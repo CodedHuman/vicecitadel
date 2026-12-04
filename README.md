@@ -81,15 +81,15 @@ integrated GPU, set `VICTORY_ADAPTER` to the matching model suffix.
 1. Use **Update Source → Build** to get the Windows submission-thread priority
    fix. Run your current settings once so you have a reference on the new build.
    You can also try steps 2 and 3 on the previous `e2cbc10` build.
-2. Keep your working settings and append the
+2. Save a copy of your working environment variables, then append the
    [overlap settings](profiles/americas-g14-prologue-overlap.txt). Run the same
    section of the prison for 60 seconds after the cache warms. The relay lets a
    worker merge GPU writes while the CPU prepares the next submission. Its
    first test keeps copy-back on the graphics queue.
-3. If the first test runs cleanly, change the last `VICTORY_RELAY_COPY=0` to
+3. If the first test runs cleanly, change `VICTORY_RELAY_COPY=0` to
    `VICTORY_RELAY_COPY=1` and repeat. The second test moves readback to the copy
-   queue when the driver supports it. Remove the overlap settings if geometry
-   flickers again, audio stalls, or shared GPU memory climbs.
+   queue when the driver supports it. Restore your saved environment variables
+   if geometry flickers again, audio stalls, or shared GPU memory climbs.
 
 Save `game.log` from each run before starting the next. Compare FPS, CPU
 preparation, GPU time, copy-back time and volume, and peak shared GPU memory.
