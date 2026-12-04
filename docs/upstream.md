@@ -1,6 +1,6 @@
 # Upstream selection
 
-**MiniVI at `ab8e3372b8cef19d68c2661f42a737faa9450052`** is the current pin. The previous `d1940b4` pin with the stage-2 relay is the G14 comparison point. [Pinned upstream](https://github.com/Androtim/MiniVI/tree/ab8e3372b8cef19d68c2661f42a737faa9450052)
+**MiniVI at `c540b15d99d063fda0244627d2b3095ca25bd04e`** is the current pin. It includes ReVIctory’s descriptor write deduplication, texture upload fixes, and occlusion and interior lighting fixes. The G14 overlap preset still requests 256 in-flight lists because the previous warm runs recorded no list-cap settles in the sampled gameplay. [Pinned upstream](https://github.com/Androtim/MiniVI/tree/c540b15d99d063fda0244627d2b3095ca25bd04e)
 
 | Candidate | Evidence |
 | --- | --- |
@@ -25,6 +25,22 @@
 | [MiniVI #414](https://github.com/Androtim/MiniVI/pull/414) and [#417](https://github.com/Androtim/MiniVI/pull/417) | Retries Windows' execution-speed throttling opt-out and applies render submission and helper priorities on systems with uniform CPU cores, including Ryzen 6000. #414 also enables triple buffering and updates the swapchain's tearing handling. |
 | [MiniVI #418](https://github.com/Androtim/MiniVI/pull/418) | Splits title-memory allocations above 256 MiB into 64 MiB Windows sections to cut stalls while Windows walks mapped views. This changes how memory is mapped and reclaimed. The title still sees the same page pool. |
 | [MiniVI #422](https://github.com/Androtim/MiniVI/pull/422) and [#423](https://github.com/Androtim/MiniVI/pull/423) | Cap long-session growth of cached descriptor views, evict idle ones, and correctly refresh descriptor records that cross a watched-page boundary. |
+| [MiniVI #424](https://github.com/Androtim/MiniVI/pull/424) | Offloads audio decoding and convolution to bounded worker pools. Check audio continuity and CPU scheduling on the G14. |
+| [MiniVI #425](https://github.com/Androtim/MiniVI/pull/425) | Skips redundant writes to write-combined descriptor metadata, scopes copy barriers, and filters already-guarded memory. |
+| [MiniVI #426](https://github.com/Androtim/MiniVI/pull/426) and [#430](https://github.com/Androtim/MiniVI/pull/430) | Prevents uploads from reading incomplete or recycled staging data. Adds a far-depth placeholder for pending occlusion data and stencil-aware indoor ambient lighting. Recheck flicker, character lighting, and reflections in motion. |
+
+## What the RX 6700S traces say
+
+Median sampled gameplay FPS ranged from 7.55 to 7.90 across four runs on the 8 GB RX 6700S, after discarding 60 seconds. Median CPU preparation was 71–74 ms per frame, with 24–26 ms preparing buffer copies and 18–20 ms on the relay landing GPU writes back in title memory. Those timings can overlap. The logged GPU wait was near zero with the relay, which reports how long the submitter blocked. Use a [PIX timing capture](https://devblogs.microsoft.com/pix/timing-captures-new/) or [PresentMon](https://github.com/GameTechDev/PresentMon) to observe GPU activity and per-present timing with overlap still enabled. MiniVI’s `VICTORY_GPU_TIMING` changes the submission path to a synchronous one.
+
+In the three runs with persistent texture backlogs, median windows had 28,256–34,065 slots due and spent 770–881 ms holding the queue lock to collect those slots per five-second report. The texture workers and descriptor writers waited 11.6–13.6 seconds in aggregate per report. Threads can wait at the same time, so these figures are neither render-thread latency nor a forecast of FPS gains. Lowering render scale would reduce pixel work. It cannot directly reduce the descriptor scan, and the low-backlog run still reached only 7.6 FPS. Buffer preparation and readback need independent measurements.
+
+| Reference | What transfers to Windows on the G14 |
+| --- | --- |
+| [ReVIctory through MiniVI #425](https://github.com/Androtim/MiniVI/pull/425) and [#430](https://github.com/Androtim/MiniVI/pull/430) | Skip unchanged descriptor metadata writes and keep a valid view through streaming races. Both address work or visual artifacts already visible in the current path. |
+| [LucVIa](https://github.com/Lkxex/LucVIa/tree/752ba0d32df1c3c8300791365ccbcfc1aa8369f6#prologue-benchmark) | A comparison for the same scene on an 8 GB desktop Radeon. Its frame rate includes a different set of quality, upscaling, readback, and residency choices. Isolate one change at a time on the laptop. |
+| [Dolphin deferred copies](https://github.com/dolphin-emu/dolphin/blob/master/Source/Android/app/src/main/res/values/strings.xml) and [Xenia Edge resolve tracking](https://github.com/wmarti/xenia-edge/blob/edge/src/xenia/gpu/d3d12/d3d12_command_processor.h) | Keep some GPU output on the device until a guest observation requires CPU visibility. First measure which GPU-written ranges MiniVI’s title CPU, CPU-side texture refreshes, and other queues actually use. Retain eager visibility for ranges with unknown consumers, CPU-polled values, and alias or remap boundaries. |
+| [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) and [D3D12 heap types](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type) | The patched RADV approach demonstrates sharing backing pages on its Linux path. For Windows and a discrete GPU, test a narrowly scoped CPU-write/GPU-read allocation before considering a larger memory redesign. GPU upload heaps require support and consume local budget, which is scarce in these traces. The four runs reached 5.2–5.7 GiB of shared GPU memory and 1.3–1.9 GiB of remaining system commit in sampled warm windows. |
 
 ## Startup memory and rendering
 

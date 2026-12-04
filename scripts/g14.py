@@ -57,6 +57,11 @@ FRAME_DETAIL = re.compile(
     r"(?P<copy_back_mb>\d+\.\d+) MB\), (?P<draws>\d+) draws/frame, "
     r"dropped (?P<missing_pipeline_draws>\d+) without a host pipeline"
 )
+TEXTURE_QUEUE = re.compile(r"textures picked by index, the queue: (\d+) slots, (\d+) of them due")
+TEXTURE_QUEUE_LOCK = re.compile(
+    r"the texture queue's lock in the last 5 seconds: .*?waited for (\d+) ms "
+    r".*?; held (\d+) ms taking the slots due"
+)
 
 
 def summarize(lines, warmup, *, include_startup=False):
@@ -65,6 +70,8 @@ def summarize(lines, warmup, *, include_startup=False):
     pace = []
     frame_details = []
     tile_pool = []
+    texture_queue_counts = []
+    texture_queue_locks = []
     use_ratios = []
     relay_started = False
     copy_queue_fallback = False
@@ -100,6 +107,10 @@ def summarize(lines, warmup, *, include_startup=False):
             continue
         if tiles:
             tile_pool.append(tuple(map(int, tiles.groups())))
+        if counts := TEXTURE_QUEUE.search(line):
+            texture_queue_counts.append(tuple(map(int, counts.groups())))
+        if locks := TEXTURE_QUEUE_LOCK.search(line):
+            texture_queue_locks.append(tuple(map(int, locks.groups())))
         if "an aperture segment of the card's memory passed" in line:
             aperture_trips += 1
         if "telemetry: memory telemetry" in line:
@@ -142,6 +153,12 @@ def summarize(lines, warmup, *, include_startup=False):
         "preferred_tile_heap_mib": preferred_tile_heap_mib,
         "sampled_peak_tile_heap_mib": max((heap for _, heap in tile_pool), default=None),
         "median_sample_unassigned_tiles_mib": median(max(0, heap - mapped) for mapped, heap in tile_pool) if tile_pool else None,
+        "texture_queue_samples": len(texture_queue_counts),
+        "median_sample_queued_texture_slots": median(total for total, _ in texture_queue_counts) if texture_queue_counts else None,
+        "median_sample_due_texture_slots": median(due for _, due in texture_queue_counts) if texture_queue_counts else None,
+        "texture_queue_lock_samples": len(texture_queue_locks),
+        "median_texture_queue_aggregate_thread_wait_ms_per_5s": median(wait for wait, _ in texture_queue_locks) if texture_queue_locks else None,
+        "median_texture_queue_due_lock_held_ms_per_5s": median(held for _, held in texture_queue_locks) if texture_queue_locks else None,
         "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
         "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
         "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
