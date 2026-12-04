@@ -20,10 +20,9 @@ fn main() {
 
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let upstream = root.join("upstream/minivi");
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    // Cargo puts OUT_DIR at <profile>/build/<package-hash>/out.
-    let profile_dir = out.ancestors().nth(3).expect("Cargo profile directory");
-    let runner = profile_dir.join("victory.exe");
+    let target_dir = root.join("target");
+    // Americas Launcher looks here even if Cargo stores intermediates elsewhere.
+    let runner = target_dir.join("release").join("victory.exe");
     println!("cargo:rerun-if-changed={}", upstream.display());
     println!("cargo:rerun-if-changed={}", runner.display());
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
@@ -52,7 +51,7 @@ fn main() {
 
     let target = env::var("TARGET").expect("Cargo build target");
     // A separate target directory avoids taking the outer Cargo build's lock.
-    let build_dir = profile_dir.join("minivi-build");
+    let build_dir = target_dir.join("minivi-build");
     let mut cargo = Command::new("cargo");
     cargo.current_dir(&upstream)
         // Let rustup read MiniVI's rust-toolchain.toml, even when the launcher
@@ -75,6 +74,7 @@ fn main() {
 
     let built = build_dir.join(target).join("release").join("MiniVI.exe");
     install_runner(&built, &runner);
+    println!("cargo:warning=Americas Launcher runner: {}", runner.display());
 }
 
 fn install_runner(built: &Path, runner: &Path) {
@@ -82,8 +82,12 @@ fn install_runner(built: &Path, runner: &Path) {
     if fs::read(runner).is_ok_and(|installed| installed == executable) {
         return;
     }
-    let temporary = runner.with_extension("exe.tmp");
+    fs::create_dir_all(runner.parent().expect("Runner output directory"))
+        .expect("Creating the Americas Launcher runner directory");
+    let temporary = runner.with_extension(format!("exe.{}.tmp", std::process::id()));
     fs::write(&temporary, executable).expect("Staging the MiniVI executable for Americas Launcher");
-    fs::rename(temporary, runner)
-        .expect("Installing victory.exe; close the running game if the file is in use");
+    if let Err(error) = fs::rename(&temporary, runner) {
+        let _ = fs::remove_file(temporary);
+        panic!("Installing victory.exe; close the running game if the file is in use: {error}");
+    }
 }
