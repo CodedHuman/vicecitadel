@@ -48,6 +48,7 @@ TILE_POOL = re.compile(
     r"victory_gpu::tiles: textures with levels on demand: .*?, (\d+) MB of the card given to "
     r".*?; the pool's heaps (\d+) MB"
 )
+TILE_HEAP_SIZE = re.compile(r"preferred tiled texture heap size \(VICTORY_TILE_HEAP_MB\) mib=(\d+)")
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
 FRAME_DETAIL = re.compile(
     r"copies (?P<buffer_copy_ms>\d+\.\d+) ms (?P<buffer_copy_mb>\d+\.\d+) MB, "
@@ -69,6 +70,7 @@ def summarize(lines, warmup, *, include_startup=False):
     copy_queue_fallback = False
     aperture_trips = 0
     sectioned_pools = 0
+    preferred_tile_heap_mib = None
     gameplay = None
     for line in lines:
         line = ANSI_SGR.sub("", line)
@@ -77,6 +79,8 @@ def summarize(lines, warmup, *, include_startup=False):
             continue
         if "title pages split across sections to bound per-section view list" in line:
             sectioned_pools += 1
+        if heap_size := TILE_HEAP_SIZE.search(line):
+            preferred_tile_heap_mib = int(heap_size[1])
         is_host_line = f" {GPU_MODULE}" in line
         tiles = TILE_POOL.search(line)
         if not is_host_line and not tiles:
@@ -135,6 +139,7 @@ def summarize(lines, warmup, *, include_startup=False):
         } if memory else {},
         "sampled_max_vram_budget_pct": round(max(use_ratios) * 100, 1) if use_ratios else None,
         "tile_pool_samples": len(tile_pool),
+        "preferred_tile_heap_mib": preferred_tile_heap_mib,
         "sampled_peak_tile_heap_mib": max((heap for _, heap in tile_pool), default=None),
         "median_sample_unassigned_tiles_mib": median(max(0, heap - mapped) for mapped, heap in tile_pool) if tile_pool else None,
         "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
