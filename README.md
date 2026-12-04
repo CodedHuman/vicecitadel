@@ -28,6 +28,8 @@ The launcher requests the Series S profile at 720p internal resolution, capped a
 | `streaming-1024` | On-demand tiled texture residency, including eligible large 2D textures, with the largest staged mip capped at 1024 pixels. Check for texture pop-in, black surfaces, and blurred detail. |
 | `buffer-768` | Cap the card-resident buffer cache at 768 MiB vs. MiniVI's 1024 MiB low-VRAM default in this mode. Check for increased CPU preparation, uploads, or stutter. |
 | `startup-low-memory` | Apply the G14 startup preset's texture, staging and worker limits to the terminal runner. Use this to investigate an early out-of-memory crash. |
+| `prologue-speed` | Startup settings plus submission batching and the smaller card-buffer placement threshold. |
+| `prologue-lighting` | Startup settings plus the indoor diffuse floor and reflection estimate. |
 
 Select a profile with `--profile`. Every launch gets a fresh settings home, each profile warms its own shader cache, and the profiles share title data and saves. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
 
@@ -58,6 +60,20 @@ executable. Keep your current settings somewhere if you want to compare them.
 Check that the log names your Radeon RX 6700S or RX 6800S. If it picks the
 integrated GPU, set `VICTORY_ADAPTER` to the matching model suffix.
 
+### Prologue speed and lighting
+
+1. Save a copy of your working `target\release\victory.exe` before rebuilding.
+   Use **Update Source → Build** to pick up the new submission and shader fixes.
+   Run the prison scene once to warm the shader cache for this build.
+2. Keep the low-memory preset and append the
+   [speed settings](profiles/americas-g14-prologue-speed.txt) in **Launch Options**.
+   Compare the same part of the prison after the cache warms, with frame generation
+   and ray tracing off. Remove the speed settings if shared GPU memory or stalls rise.
+3. For dark faces or bright sky-colored reflections indoors, test the
+   [lighting settings](profiles/americas-g14-prologue-lighting.txt) on their own.
+   `VICTORY_AMBIENT_FLOOR` lifts indirect light in shadowed areas, and
+   `VICTORY_AMBIENT_SPECULAR` changes how missed reflections are filled.
+
 After a crash, copy the launcher's game log before the next run overwrites it.
 From the updated ViceCitadel checkout, include startup samples in the summary:
 
@@ -69,6 +85,6 @@ For a different launcher log location, pass your saved copy. The summary may
 have no samples if the crash occurs before MiniVI's first report. The exact
 failure line and exit code are useful in either case. See the
 [startup investigation notes](docs/upstream.md#startup-memory-and-rendering)
-for interpreting the results.
+for interpreting the results and the LucVIa comparison.
 
 [Americas Launcher's custom runner configuration](https://github.com/isaac-btw/AmericasLauncher/blob/48d5a68/src/AmericasLauncher/Data/runners.json)

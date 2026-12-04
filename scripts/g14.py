@@ -13,6 +13,11 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream" / "minivi"
 STARTUP_PROFILE = ROOT / "profiles" / "americas-g14-low-memory.txt"
+STARTUP_PROFILES = {
+    "startup-low-memory": (STARTUP_PROFILE,),
+    "prologue-speed": (STARTUP_PROFILE, ROOT / "profiles" / "americas-g14-prologue-speed.txt"),
+    "prologue-lighting": (STARTUP_PROFILE, ROOT / "profiles" / "americas-g14-prologue-lighting.txt"),
+}
 PROFILES = {
     "baseline": (),
     "streaming-1024": (
@@ -34,12 +39,17 @@ TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+")
 ANSI_SGR = re.compile(r"\x1b\[[\d;]*m")
 GPU_MODULE = "victory_gpu::host"
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
+FRAME_DETAIL = re.compile(
+    r"; (\d+\.\d+) on the GPU; (\d+\.\d+) copying back \d+\.\d+ MB\), "
+    r"(\d+) draws/frame, dropped (\d+) without a host pipeline"
+)
 
 
 def summarize(lines, warmup, *, include_startup=False):
     """Report sampled memory extrema for gameplay or the entire run."""
     memory = []
     pace = []
+    frame_details = []
     use_ratios = []
     gameplay = None
     for line in lines:
@@ -65,6 +75,8 @@ def summarize(lines, warmup, *, include_startup=False):
                     use_ratios.append(sample["dedicated_mb"] / sample["budget_mb"])
         if f" {GPU_MODULE}: " in line and (sample := FRAME_SAMPLE.search(line)):
             pace.append(tuple(map(float, sample.groups())))
+            if detail := FRAME_DETAIL.search(line, sample.end()):
+                frame_details.append(tuple(map(float, detail.groups())))
     return {
         "gameplay_detected": gameplay is not None,
         "warmup_seconds_excluded": 0 if include_startup else warmup,
@@ -82,13 +94,21 @@ def summarize(lines, warmup, *, include_startup=False):
         "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
         "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
         "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
+        "frame_detail_samples": len(frame_details),
+        **{
+            f"median_sample_{name}": round(median(row[index] for row in frame_details), 2) if frame_details else None
+            for index, name in enumerate(("gpu_ms", "copy_back_ms", "draws", "missing_pipeline_draws"))
+        },
     }
 
 
 def runtime_command(runtime, title, profile):
     command = [str(runtime), "play", str(title), "--series-s", "--dlss", "off", "--fps", "30"]
-    if profile == "startup-low-memory":
-        settings = STARTUP_PROFILE.read_text(encoding="utf-8").splitlines()
+    if profile in STARTUP_PROFILES:
+        settings = [
+            line for path in STARTUP_PROFILES[profile]
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
     else:
         settings = PROFILES[profile]
     for setting in dict.fromkeys((*COMMON_SETTINGS, *settings)):
@@ -150,7 +170,7 @@ def main():
     commands = cli.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Run the pinned Windows build")
     run.add_argument("--title", required=True, type=Path, help="Path to the locally supplied title executable")
-    run.add_argument("--profile", choices=(*PROFILES, "startup-low-memory"), default="baseline")
+    run.add_argument("--profile", choices=(*PROFILES, *STARTUP_PROFILES), default="baseline")
     run.add_argument("--adapter", help="Optional DXGI adapter name substring, such as 6800S")
     run.add_argument("--state", type=Path, help="Default: %%LOCALAPPDATA%%/ViceCitadel")
     report = commands.add_parser("summarize", help="Summarize one MiniVI play log")
