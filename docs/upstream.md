@@ -1,6 +1,6 @@
 # Upstream selection
 
-**MiniVI at `e2cbc10bc51bdf66a4ee596c4dd86969056c04d1`** is the current pin. The previous pin, `48379ce`, reached the prison prologue at a reported 3–4 FPS on the G14. The updated revision can be compared against that run. [Pinned upstream](https://github.com/Androtim/MiniVI/tree/e2cbc10bc51bdf66a4ee596c4dd86969056c04d1)
+**MiniVI at `d1940b40d9ed91326f780015617b628cebf28c21`** is the current pin. The previous pin, `e2cbc10`, reached the prison prologue at a reported 4 FPS on the G14 with improved visuals. [Pinned upstream](https://github.com/Androtim/MiniVI/tree/d1940b40d9ed91326f780015617b628cebf28c21)
 
 | Candidate | Evidence |
 | --- | --- |
@@ -22,6 +22,7 @@
 | [MiniVI #393](https://github.com/Androtim/MiniVI/pull/393) and [#408](https://github.com/Androtim/MiniVI/pull/408) | Fewer descriptor writes, GPU readback waits, and repeated command-list scans. #408 incorporates work from VIctory-9070XT and ReVIctory. |
 | [MiniVI #415](https://github.com/Androtim/MiniVI/pull/415) | Batches and deduplicates barriers, skips GPU drains between joined submissions when no wait is required, and removes pipeline-name lock contention. It incorporates work from ReVIctory and VIctory-xmem. |
 | [MiniVI #412](https://github.com/Androtim/MiniVI/pull/412) | Corrects helper-lane and wave32-on-wave64 shader lowering with a shader-cache key change. Its reported artifact is missing or stippled alpha-tested geometry on RDNA 3/4. The G14's indoor lighting is a separate check. |
+| [MiniVI #414](https://github.com/Androtim/MiniVI/pull/414) and [#417](https://github.com/Androtim/MiniVI/pull/417) | Retries Windows' execution-speed throttling opt-out and applies render submission and helper priorities on systems with uniform CPU cores, including Ryzen 6000. #414 also enables triple buffering and updates the swapchain's tearing handling. |
 
 ## Startup memory and rendering
 
@@ -38,6 +39,20 @@ The larger architectural target is eliminating duplicate copies of console memor
 
 ### LucVIa comparison
 
-Use the pinned LucVIa revision above and its documented from-source build and Series S launch script, without `-FrameGen`. Leave its runtime data and shader cache in the separate LucVIa directory the script creates. Compare the same prologue route with the same rendered resolution where possible, after each runtime has warmed its own cache. Record render scale and quality differences with each result. The upstream 15.6–18.7 figure includes upscaling and comes from a desktop RX 6600.
+For a direct comparison, run this in a fresh PowerShell terminal from the parent directory where you want the separate LucVIa checkout. Its native runner and the Americas Launcher installation can coexist. The command uses Series S and leaves frame generation off. Replace the example title path with your local one.
 
-The source leads I would carry over first if LucVIa wins on the G14 are its narrower copy-back ranges and the smaller texture pool blocks. Its published launch script sets multiple residency and quality options together, so a run of that script cannot attribute the gain to any individual change. [Pinned launch script](https://github.com/Lkxex/LucVIa/blob/752ba0d32df1c3c8300791365ccbcfc1aa8369f6/scripts/play-lucvia.ps1)
+```powershell
+git clone --filter=blob:none --no-checkout https://github.com/Lkxex/LucVIa.git
+Set-Location LucVIa
+git checkout --detach 752ba0d32df1c3c8300791365ccbcfc1aa8369f6
+cargo build --locked --release --bin victory
+if ($LASTEXITCODE -ne 0) { throw "LucVIa build failed" }
+$env:VICTORY_HOME = Join-Path $env:LOCALAPPDATA 'LucVIa-G14-test'
+.\scripts\play-lucvia.ps1 -Exe 'D:\Title\title.exe' -Console series-s -DataDir $env:VICTORY_HOME
+```
+
+Compare the same prologue route after each runtime has warmed its own cache. Record render scale and quality differences with each result. The upstream 15.6–18.7 figure includes upscaling and comes from a desktop RX 6600.
+
+The ViceCitadel overlap test uses the existing stage-2 relay and card-side buffer copies. It keeps MiniVI's 256-list throttle and aperture back-off. LucVIa uses a 512-list throttle and a separate copy queue. Enable that queue in ViceCitadel only after testing the relay on the graphics queue. MiniVI's `-Amd` script normally leaves both switches out. [Pinned LucVIa settings](https://github.com/Lkxex/LucVIa/blob/752ba0d32df1c3c8300791365ccbcfc1aa8369f6/scripts/play-lucvia.ps1) · [MiniVI AMD script](https://github.com/Androtim/MiniVI/blob/d1940b40d9ed91326f780015617b628cebf28c21/scripts/play-minivi.ps1)
+
+If the warmed run spends most of its time copying GPU writes back even with the copy queue, LucVIa's narrower copy-back ranges are the next code to evaluate. If overflow into shared GPU memory triggers aperture back-off first, compare its 8 MiB texture blocks and texture caps against MiniVI's 64 MiB blocks. The LucVIa benchmark changes residency, rendering quality and readback together, so it gives no per-change estimate. [LucVIa texture pool changes](https://github.com/Lkxex/LucVIa/commit/dfbcb37)

@@ -13,10 +13,16 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream" / "minivi"
 STARTUP_PROFILE = ROOT / "profiles" / "americas-g14-low-memory.txt"
+SPEED_PROFILE = ROOT / "profiles" / "americas-g14-prologue-speed.txt"
+LIGHTING_PROFILE = ROOT / "profiles" / "americas-g14-prologue-lighting.txt"
+OVERLAP_PROFILE = ROOT / "profiles" / "americas-g14-prologue-overlap.txt"
+PROLOGUE_SETTINGS = (STARTUP_PROFILE, SPEED_PROFILE, LIGHTING_PROFILE)
 STARTUP_PROFILES = {
     "startup-low-memory": (STARTUP_PROFILE,),
-    "prologue-speed": (STARTUP_PROFILE, ROOT / "profiles" / "americas-g14-prologue-speed.txt"),
-    "prologue-lighting": (STARTUP_PROFILE, ROOT / "profiles" / "americas-g14-prologue-lighting.txt"),
+    "prologue-speed": (STARTUP_PROFILE, SPEED_PROFILE),
+    "prologue-lighting": (STARTUP_PROFILE, LIGHTING_PROFILE),
+    "prologue-reference": PROLOGUE_SETTINGS,
+    "prologue-overlap": (*PROLOGUE_SETTINGS, OVERLAP_PROFILE),
 }
 PROFILES = {
     "baseline": (),
@@ -40,7 +46,7 @@ ANSI_SGR = re.compile(r"\x1b\[[\d;]*m")
 GPU_MODULE = "victory_gpu::host"
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
 FRAME_DETAIL = re.compile(
-    r"; (\d+\.\d+) on the GPU; (\d+\.\d+) copying back \d+\.\d+ MB\), "
+    r"; (\d+\.\d+) on the GPU; (\d+\.\d+) copying back (\d+\.\d+) MB\), "
     r"(\d+) draws/frame, dropped (\d+) without a host pipeline"
 )
 
@@ -51,6 +57,9 @@ def summarize(lines, warmup, *, include_startup=False):
     pace = []
     frame_details = []
     use_ratios = []
+    relay_started = False
+    copy_queue_fallback = False
+    aperture_trips = 0
     gameplay = None
     for line in lines:
         line = ANSI_SGR.sub("", line)
@@ -61,11 +70,17 @@ def summarize(lines, warmup, *, include_startup=False):
             if gameplay is None:
                 gameplay = datetime.fromisoformat(stamp[0].replace("Z", "+00:00"))
             continue
+        if "what shaders wrote is copied back by a thread of its own" in line:
+            relay_started = True
+        if "no copy queue: what shaders wrote" in line:
+            copy_queue_fallback = True
         if not include_startup and (
             gameplay is None
             or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
         ):
             continue
+        if "an aperture segment of the card's memory passed" in line:
+            aperture_trips += 1
         if "telemetry: memory telemetry" in line:
             fields = dict(re.findall(r"\b([a-z_]+)=(\d+)\b", line))
             if all(key in fields for key in MEMORY_KEYS):
@@ -80,6 +95,9 @@ def summarize(lines, warmup, *, include_startup=False):
     return {
         "gameplay_detected": gameplay is not None,
         "warmup_seconds_excluded": 0 if include_startup else warmup,
+        "relay_started": relay_started,
+        "copy_queue_fallback": copy_queue_fallback,
+        "aperture_pressure_events": aperture_trips,
         "memory_samples": len(memory),
         "frame_rate_samples": len(pace),
         "sampled_peak_mib": {
@@ -97,12 +115,12 @@ def summarize(lines, warmup, *, include_startup=False):
         "frame_detail_samples": len(frame_details),
         **{
             f"median_sample_{name}": round(median(row[index] for row in frame_details), 2) if frame_details else None
-            for index, name in enumerate(("gpu_ms", "copy_back_ms", "draws", "missing_pipeline_draws"))
+            for index, name in enumerate(("gpu_ms", "copy_back_ms", "copy_back_mb", "draws", "missing_pipeline_draws"))
         },
     }
 
 
-def runtime_command(runtime, title, profile):
+def runtime_command(runtime, title, profile, *, copy_queue=False):
     command = [str(runtime), "play", str(title), "--series-s", "--dlss", "off", "--fps", "30"]
     if profile in STARTUP_PROFILES:
         settings = [
@@ -111,8 +129,11 @@ def runtime_command(runtime, title, profile):
         ]
     else:
         settings = PROFILES[profile]
-    for setting in dict.fromkeys((*COMMON_SETTINGS, *settings)):
-        command.extend(("--set", setting))
+    environment = dict(setting.split("=", 1) for setting in (*COMMON_SETTINGS, *settings))
+    if copy_queue:
+        environment["VICTORY_RELAY_COPY"] = "1"
+    for key, value in environment.items():
+        command.extend(("--set", f"{key}={value}"))
     return command
 
 
@@ -155,13 +176,16 @@ def launch(args):
         if not runtime.is_file():
             raise ValueError("Build the pinned MiniVI release first using the README commands.")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-    home = state / "runs" / f"{run_id}-{args.profile}"
+    label = f"{args.profile}-copy-queue" if args.copy_queue else args.profile
+    home = state / "runs" / f"{run_id}-{label}"
     home.mkdir(parents=True)
-    env = runtime_environment(state, home, revision, args.profile, args.adapter)
+    cache_profile = "prologue-reference" if args.profile == "prologue-overlap" else args.profile
+    env = runtime_environment(state, home, revision, cache_profile, args.adapter)
     if args.adapter:
         print(f"Requested adapter: {args.adapter}. Check the resolved adapter in the log.", flush=True)
     print(f"Run files: {home}", flush=True)
-    result = subprocess.run(runtime_command(runtime, title, args.profile), cwd=home, env=env, check=False)
+    command = runtime_command(runtime, title, args.profile, copy_queue=args.copy_queue)
+    result = subprocess.run(command, cwd=home, env=env, check=False)
     return result.returncode
 
 
@@ -171,6 +195,7 @@ def main():
     run = commands.add_parser("run", help="Run the pinned Windows build")
     run.add_argument("--title", required=True, type=Path, help="Path to the locally supplied title executable")
     run.add_argument("--profile", choices=(*PROFILES, *STARTUP_PROFILES), default="baseline")
+    run.add_argument("--copy-queue", action="store_true", help="Test copy-queue readback with prologue-overlap")
     run.add_argument("--adapter", help="Optional DXGI adapter name substring, such as 6800S")
     run.add_argument("--state", type=Path, help="Default: %%LOCALAPPDATA%%/ViceCitadel")
     report = commands.add_parser("summarize", help="Summarize one MiniVI play log")
@@ -184,6 +209,8 @@ def main():
 
     try:
         if args.command == "run":
+            if args.copy_queue and args.profile != "prologue-overlap":
+                cli.error("--copy-queue requires --profile prologue-overlap")
             return launch(args)
         if args.warmup < 0:
             cli.error("--warmup must be zero or greater")

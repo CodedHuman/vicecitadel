@@ -30,8 +30,10 @@ The launcher requests the Series S profile at 720p internal resolution, capped a
 | `startup-low-memory` | Apply the G14 startup preset's texture, staging and worker limits to the terminal runner. Use this to investigate an early out-of-memory crash. |
 | `prologue-speed` | Startup settings plus submission batching and the smaller card-buffer placement threshold. |
 | `prologue-lighting` | Startup settings plus the indoor diffuse floor and reflection estimate. |
+| `prologue-reference` | Startup, speed, and lighting settings together. |
+| `prologue-overlap` | Same rendering and memory settings as `prologue-reference`, with overlapping submission and copy-back. Add `--copy-queue` for the second test below. |
 
-Select a profile with `--profile`. Every launch gets a fresh settings home, each profile warms its own shader cache, and the profiles share title data and saves. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
+Select a profile with `--profile`. Every launch gets a fresh settings home. The reference and overlap runs share a shader cache and all profiles share title data and saves. Other profiles each warm their own shader cache. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
 
 Warm each profile once. Then run the same save and outdoor route for at least three minutes per profile while plugged in, with the same GPU mode, AMD driver, and power profile. Keep the game in the foreground and leave the in-game settings alone. Exit normally and use the log path printed by MiniVI.
 
@@ -73,6 +75,37 @@ integrated GPU, set `VICTORY_ADAPTER` to the matching model suffix.
    [lighting settings](profiles/americas-g14-prologue-lighting.txt) on their own.
    `VICTORY_AMBIENT_FLOOR` lifts indirect light in shadowed areas, and
    `VICTORY_AMBIENT_SPECULAR` changes how missed reflections are filled.
+
+### Overlap submission and copy-back
+
+1. Use **Update Source → Build** to get the Windows submission-thread priority
+   fix. Run your current settings once so you have a reference on the new build.
+   You can also try steps 2 and 3 on the previous `e2cbc10` build.
+2. Keep your working settings and append the
+   [overlap settings](profiles/americas-g14-prologue-overlap.txt). Run the same
+   section of the prison for 60 seconds after the cache warms. The relay lets a
+   worker merge GPU writes while the CPU prepares the next submission. Its
+   first test keeps copy-back on the graphics queue.
+3. If the first test runs cleanly, change the last `VICTORY_RELAY_COPY=0` to
+   `VICTORY_RELAY_COPY=1` and repeat. The second test moves readback to the copy
+   queue when the driver supports it. Remove the overlap settings if geometry
+   flickers again, audio stalls, or shared GPU memory climbs.
+
+Save `game.log` from each run before starting the next. Compare FPS, CPU
+preparation, GPU time, copy-back time and volume, and peak shared GPU memory.
+`relay_started` confirms the worker ran. `copy_queue_fallback` reports that
+the runner tried the copy queue and had to fall back. Aperture pressure events
+show when the driver memory limit forced early retirement of GPU work.
+
+If the log still shows many draws dropped for missing pipelines after a warm
+run, close the game and run `victory.exe warm --used --jobs 2` using the same
+executable path, cache directory, and shader settings as the launcher. From
+PowerShell, the executable is `& .\target\release\victory.exe` in the custom
+runner checkout. Keep `VICTORY_CACHE_DIR` in sync if you set a custom cache
+path. The warmer can build only pipelines the runner has recorded in that
+cache.
+
+### Startup crashes and logging
 
 After a crash, copy the launcher's game log before the next run overwrites it.
 From the updated ViceCitadel checkout, include startup samples in the summary:
