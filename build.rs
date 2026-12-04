@@ -59,7 +59,7 @@ fn prepare_minivi(upstream: &Path, target_dir: &Path, patch: &Path) -> (PathBuf,
     );
     run(
         git().args(["apply", "--cached", "--whitespace=nowarn", "--"]).arg(patch),
-        "Applying the ViceCitadel texture queue patch",
+        "Applying the ViceCitadel runtime patch",
     );
     fs::create_dir_all(&source).expect("Creating a patched MiniVI source directory");
     let mut prefix = OsString::from("--prefix=");
@@ -83,7 +83,7 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let upstream = root.join("upstream/minivi");
     let target_dir = root.join("target");
-    let patch = root.join("patches/minivi-texture-queue.patch");
+    let patch = root.join("patches/minivi-runtime.patch");
     // Americas Launcher looks here even if Cargo stores intermediates elsewhere.
     let runner = target_dir.join("release").join("victory.exe");
     println!("cargo:rerun-if-changed={}", upstream.display());

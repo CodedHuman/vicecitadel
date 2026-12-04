@@ -16,6 +16,7 @@ STARTUP_PROFILE = ROOT / "profiles" / "americas-g14-low-memory.txt"
 SPEED_PROFILE = ROOT / "profiles" / "americas-g14-prologue-speed.txt"
 LIGHTING_PROFILE = ROOT / "profiles" / "americas-g14-prologue-lighting.txt"
 OVERLAP_PROFILE = ROOT / "profiles" / "americas-g14-prologue-overlap.txt"
+SPLIT_PROFILE = ROOT / "profiles" / "americas-g14-prologue-split.txt"
 PROLOGUE_SETTINGS = (STARTUP_PROFILE, SPEED_PROFILE, LIGHTING_PROFILE)
 STARTUP_PROFILES = {
     "startup-low-memory": (STARTUP_PROFILE,),
@@ -23,6 +24,7 @@ STARTUP_PROFILES = {
     "prologue-lighting": (STARTUP_PROFILE, LIGHTING_PROFILE),
     "prologue-reference": PROLOGUE_SETTINGS,
     "prologue-overlap": (*PROLOGUE_SETTINGS, OVERLAP_PROFILE),
+    "prologue-split": (*PROLOGUE_SETTINGS, OVERLAP_PROFILE, SPLIT_PROFILE),
 }
 PROFILES = {
     "baseline": (),
@@ -62,6 +64,14 @@ TEXTURE_QUEUE_LOCK = re.compile(
     r"the texture queue's lock in the last 5 seconds: .*?waited for (\d+) ms "
     r".*?; held (\d+) ms taking the slots due"
 )
+CARD_CLOCK = re.compile(
+    r"the card's clock per frame: nothing of ours queued (?P<graphics_queue_idle_ms>\d+\.\d+) ms "
+    r"\(the card about (?P<graphics_queue_busy_pct>\d+)% busy by this count\), "
+    r"(?P<graphics_queue_idle_during_submit_ms>\d+\.\d+) ms"
+)
+SUBMISSION_LOCK = re.compile(r"ahead of these (\d+\.\d+) waiting for the submission lock")
+HOIST = re.compile(r"thin upload order: (\d+) uploads queued, (\d+) claimed ahead")
+EARLY_STAGING = re.compile(r"texture staging before refresh reserved=(\d+) bytes=(\d+) streaming_deferrals=(\d+)")
 
 
 def summarize(lines, warmup, *, include_startup=False):
@@ -72,6 +82,11 @@ def summarize(lines, warmup, *, include_startup=False):
     tile_pool = []
     texture_queue_counts = []
     texture_queue_locks = []
+    card_samples = []
+    submission_lock_samples = []
+    hoist_samples = []
+    staging_samples = []
+    phase_drops = []
     use_ratios = []
     relay_started = False
     copy_queue_fallback = False
@@ -79,8 +94,12 @@ def summarize(lines, warmup, *, include_startup=False):
     sectioned_pools = 0
     preferred_tile_heap_mib = None
     gameplay = None
+    runner_build = None
+    split_sender_started = False
     for line in lines:
         line = ANSI_SGR.sub("", line)
+        if line.startswith("runner build "):
+            runner_build = line.removeprefix("runner build ").strip()
         stamp = TIMESTAMP.match(line)
         if not stamp:
             continue
@@ -90,7 +109,9 @@ def summarize(lines, warmup, *, include_startup=False):
             preferred_tile_heap_mib = int(heap_size[1])
         is_host_line = f" {GPU_MODULE}" in line
         tiles = TILE_POOL.search(line)
-        if not is_host_line and not tiles:
+        hoist = HOIST.search(line)
+        staging = EARLY_STAGING.search(line)
+        if not is_host_line and not tiles and not hoist and not staging:
             continue
         if "telemetry: gameplay phase started" in line:
             if gameplay is None:
@@ -100,10 +121,12 @@ def summarize(lines, warmup, *, include_startup=False):
             relay_started = True
         if "no copy queue: what shaders wrote" in line:
             copy_queue_fallback = True
-        if not include_startup and (
-            gameplay is None
-            or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
-        ):
+        if "submissions are sent by a dedicated background thread" in line:
+            split_sender_started = True
+        in_opening = gameplay is None or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
+        if in_opening and f" {GPU_MODULE}: " in line and (detail := FRAME_DETAIL.search(line)):
+            phase_drops.append(int(detail["missing_pipeline_draws"]))
+        if not include_startup and in_opening:
             continue
         if tiles:
             tile_pool.append(tuple(map(int, tiles.groups())))
@@ -111,6 +134,14 @@ def summarize(lines, warmup, *, include_startup=False):
             texture_queue_counts.append(tuple(map(int, counts.groups())))
         if locks := TEXTURE_QUEUE_LOCK.search(line):
             texture_queue_locks.append(tuple(map(int, locks.groups())))
+        if clock := CARD_CLOCK.search(line):
+            card_samples.append(clock.groupdict())
+        if lock := SUBMISSION_LOCK.search(line):
+            submission_lock_samples.append(float(lock[1]))
+        if hoist and int(hoist[1]):
+            hoist_samples.append(int(hoist[2]) / int(hoist[1]) * 100)
+        if staging:
+            staging_samples.append(tuple(map(int, staging.groups())))
         if "an aperture segment of the card's memory passed" in line:
             aperture_trips += 1
         if "telemetry: memory telemetry" in line:
@@ -132,9 +163,11 @@ def summarize(lines, warmup, *, include_startup=False):
         for key in FRAME_DETAIL.groupindex
     }
     return {
+        "runner_build": runner_build,
         "gameplay_detected": gameplay is not None,
         "warmup_seconds_excluded": 0 if include_startup else warmup,
         "relay_started": relay_started,
+        "split_sender_started": split_sender_started,
         "copy_queue_fallback": copy_queue_fallback,
         "aperture_pressure_events": aperture_trips,
         "sectioned_title_pools_seen": sectioned_pools,
@@ -159,6 +192,15 @@ def summarize(lines, warmup, *, include_startup=False):
         "texture_queue_lock_samples": len(texture_queue_locks),
         "median_texture_queue_aggregate_thread_wait_ms_per_5s": median(wait for wait, _ in texture_queue_locks) if texture_queue_locks else None,
         "median_texture_queue_due_lock_held_ms_per_5s": median(held for _, held in texture_queue_locks) if texture_queue_locks else None,
+        "peak_opening_sample_missing_pipeline_draws": max(phase_drops, default=None),
+        "median_sample_submission_lock_wait_ms": median(submission_lock_samples) if submission_lock_samples else None,
+        "median_sample_uploads_claimed_ahead_pct": round(median(hoist_samples), 2) if hoist_samples else None,
+        "median_sample_early_texture_staging_mib": round(median(data[1] for data in staging_samples) / (1 << 20), 2) if staging_samples else None,
+        "median_sample_streaming_refresh_deferrals": median(data[2] for data in staging_samples) if staging_samples else None,
+        **{
+            f"median_sample_{key}": round(median(float(row[key]) for row in card_samples), 2) if card_samples else None
+            for key in CARD_CLOCK.groupindex
+        },
         "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
         "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
         "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
@@ -220,14 +262,12 @@ def launch(args):
 
     runtime = ROOT / "target" / "release" / "victory.exe"
     if not runtime.is_file():
-        runtime = UPSTREAM / "target" / "release" / "MiniVI.exe"
-        if not runtime.is_file():
-            raise ValueError("Build the pinned MiniVI release first using the README commands.")
+        raise ValueError("Build the ViceCitadel runner first using the README commands.")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
     label = f"{args.profile}-copy-queue" if args.copy_queue else args.profile
     home = state / "runs" / f"{run_id}-{label}"
     home.mkdir(parents=True)
-    cache_profile = "prologue-reference" if args.profile == "prologue-overlap" else args.profile
+    cache_profile = "prologue-reference" if args.profile in ("prologue-overlap", "prologue-split") else args.profile
     env = runtime_environment(state, home, revision, cache_profile, args.adapter)
     if args.adapter:
         print(f"Requested adapter: {args.adapter}. Check the resolved adapter in the log.", flush=True)

@@ -26,6 +26,7 @@ The launcher requests the Series S profile at 720p internal resolution, capped a
 | `prologue-lighting` | Startup settings plus the indoor diffuse floor and reflection estimate. |
 | `prologue-reference` | Startup, speed, and lighting settings together. |
 | `prologue-overlap` | Same rendering and memory settings as `prologue-reference`, with overlapping submission and copy-back. Add `--copy-queue` for the second test below. |
+| `prologue-split` | Same settings as `prologue-overlap --copy-queue`, with command-list sending on a separate thread. |
 
 Select a profile with `--profile`. Every launch gets a fresh settings home. The reference and overlap runs share a shader cache and all profiles share title data and saves. Other profiles each warm their own shader cache. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
 
@@ -134,6 +135,14 @@ Save a copy of your current `target\release\victory.exe`, then use **Update Sour
 After a warm-up run, capture the same prison route on both executables, including the same turn toward the characters and the transition out of the cell. Use `py -3 scripts/g14.py summarize game.log --warmup 60` on each saved log. Compare rendered frame times, the texture queue’s due-lock hold time, CPU preparation, and shared GPU memory. Check character lighting, geometry flicker, texture pop-in, and audio in motion. PresentMon or PIX can show per-frame tail latency and GPU activity on the same route.
 
 The summary’s queue hold and aggregate wait fields report milliseconds per five-second log window. Aggregate wait adds time across worker threads and can exceed five seconds. Compare it alongside rendered FPS and frame times. See the [RX 6700S trace analysis](docs/upstream.md#what-the-rx-6700s-traces-say) for the initial measurements.
+
+### Opening cutscene and submission changes
+
+Use **Update Source → Build**, then launch with your existing Series S settings. The log starts with `runner build` so a new executable is easy to identify. Check the opening scene from the same starting point. One launch with a partially warmed cache helps exercise the opening pipeline fix. A repeat on the same settings separates it from the steady-state run.
+
+The new summary reports the largest opening-window loss of draws to missing pipelines and a graphics queue idle estimate. The queue estimate comes from MiniVI’s fence clock. It includes only intervals observed after queued work drained and can miss short idle gaps. Use the frame rate, submission-lock wait, and GPU queue estimate together.
+
+If the opening is stable, compare `prologue-overlap --copy-queue` with `prologue-split` on a warm run. In Americas Launcher, first set `VICTORY_RELAY_COPY=1` and `VICTORY_SEND_OWN=1` with your current relay settings, then add `VICTORY_SUBMIT_SPLIT=1` for the second run. `split_sender_started` confirms the second run activated it. Compare audio, flicker, shared GPU memory, and frame times. The split sender is opt-in.
 
 ### Startup crashes and logging
 

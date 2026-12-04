@@ -46,6 +46,26 @@ The ViceCitadel patch uses MiniVI’s existing fast hash map for slot lookups un
 
 ## Startup memory and rendering
 
+### Follow-up on the gray opening
+
+The first run of the queue build reached 7.5 FPS after warm-up. It peaked at 109 missing-pipeline draws per frame in an opening sample, compared with zero in the older warm-cache reference. The log also recorded the CPU-written movie plane path operating. It contains no image capture, so the opening pipeline drops are a concrete defect to address and the gray image still needs visual verification.
+
+The warmed graphics queue was estimated busy 59% of the time. It spent 33.7 ms per sampled frame empty while the submission thread was working. Median submission lock wait was 33.3 ms. The median share of hoisted texture uploads claimed ahead fell from 91.65% on the older reference to 19.37%, with different queue depths and cache state. The new runtime reports early staging reservations and streaming deferrals to clarify that difference. The sampled system commit headroom reached 231 MiB, so early staging is bounded and empty staging from deferred uploads returns to the pool.
+
+| PR reviewed | Disposition |
+| --- | --- |
+| [MiniVI #399](https://github.com/Androtim/MiniVI/pull/399) | Use the integer-key maps for hot draw lookups. Keep immediate copy-back for non-carded buffers. At the measured 218 MiB snapshot of card copies, a card-only shortcut would leave much of the observed copy-back traffic untouched. |
+| [ReVIctory #52](https://github.com/ReTerryDavis/ReVIctory/pull/52) | Give GPU compares a real queue-call boundary so buffer state decays before a root SRV read. Apply this on the synchronous, overlapping, and background sender paths. The report concerns RDNA 2 device removal. |
+| [ReVIctory #51](https://github.com/ReTerryDavis/ReVIctory/pull/51) and [#42](https://github.com/ReTerryDavis/ReVIctory/pull/42) | Large-list splitting is a promising way to reduce low FPS when one translating worker owns a long list. Its implementation diverges from this pin, and the reported interaction with culling order needs a separate change and test. |
+| [ReVIctory #48](https://github.com/ReTerryDavis/ReVIctory/pull/48) | Relevant to mapped ReBAR windows. The G14 profile uses a zero card-window budget, so the change does not address this run. |
+| [MiniVI #434](https://github.com/Androtim/MiniVI/pull/434) | The newer default applies to high-VRAM hardware RT profiles. Keep the current pin for the 8 GB RT-off comparison. |
+
+The local changes give concurrent fullscreen and known opening-scene passes one wall-clock deadline per frame. Previously the first waiter reserved the entire allowance and concurrent passes could drop their draw immediately. The texture path now reserves up to 32 MiB of staging ahead of the parallel refresh step per submission, so workers can populate it on the first read. The CPU-only and GPU correctness changes run on the existing configuration, with the background sender available separately for comparing frame pacing.
+
+Write tracking now keeps each shadow's pending GPU-write ranges sorted. Snapshot planning visits those ranges once and snapshots just the uncovered bytes, preserving the original copy-back and flight lifetimes. In a synthetic overlap case with 32 pending ranges, planning the uncovered intervals took about 66 ns per operation, down from 824 ns. This measures the interval calculation without GPU transfers or the cost of inserting ranges.
+
+### Memory and rendering settings
+
 | Lead | What to measure |
 | --- | --- |
 | **Allocate textures on demand.** The preset caps eligible streamed mips at 1024 pixels and disables speculative 64 MiB texture blocks. The pinned pool can allocate up to 12 blocks ahead with raw defaults. Treat that as up to 768 MiB of speculative capacity, since the allocator can stop early under pressure. | DXGI local budget, shared GPU memory, and whether the cutscene renders. Tiles require D3D12 tiled resources tier 2. [Pinned pool](https://github.com/Androtim/MiniVI/blob/48379ce88dd3c9313b6b77580410c479feda5fd8/crates/victory-gpu/src/pool.rs) · [Pinned tiles](https://github.com/Androtim/MiniVI/blob/48379ce88dd3c9313b6b77580410c479feda5fd8/crates/victory-gpu/src/tiles.rs) |
