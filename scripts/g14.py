@@ -46,8 +46,11 @@ ANSI_SGR = re.compile(r"\x1b\[[\d;]*m")
 GPU_MODULE = "victory_gpu::host"
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
 FRAME_DETAIL = re.compile(
-    r"; (\d+\.\d+) on the GPU; (\d+\.\d+) copying back (\d+\.\d+) MB\), "
-    r"(\d+) draws/frame, dropped (\d+) without a host pipeline"
+    r"copies (?P<buffer_copy_ms>\d+\.\d+) ms (?P<buffer_copy_mb>\d+\.\d+) MB, "
+    r"textures (?P<texture_prepare_ms>\d+\.\d+) ms (?P<texture_prepare_mb>\d+\.\d+) MB; "
+    r"(?P<gpu_wait_ms>\d+\.\d+) on the GPU; (?P<copy_back_ms>\d+\.\d+) copying back "
+    r"(?P<copy_back_mb>\d+\.\d+) MB\), (?P<draws>\d+) draws/frame, "
+    r"dropped (?P<missing_pipeline_draws>\d+) without a host pipeline"
 )
 
 
@@ -89,9 +92,16 @@ def summarize(lines, warmup, *, include_startup=False):
                 if sample["budget_mb"]:
                     use_ratios.append(sample["dedicated_mb"] / sample["budget_mb"])
         if f" {GPU_MODULE}: " in line and (sample := FRAME_SAMPLE.search(line)):
+            detail = FRAME_DETAIL.search(line, sample.end())
+            if not include_startup and detail and int(detail["draws"]) < 200:
+                continue
             pace.append(tuple(map(float, sample.groups())))
-            if detail := FRAME_DETAIL.search(line, sample.end()):
-                frame_details.append(tuple(map(float, detail.groups())))
+            if detail:
+                frame_details.append(detail.groupdict())
+    detail_medians = {
+        key: round(median(float(row[key]) for row in frame_details), 2) if frame_details else None
+        for key in FRAME_DETAIL.groupindex
+    }
     return {
         "gameplay_detected": gameplay is not None,
         "warmup_seconds_excluded": 0 if include_startup else warmup,
@@ -113,10 +123,8 @@ def summarize(lines, warmup, *, include_startup=False):
         "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
         "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
         "frame_detail_samples": len(frame_details),
-        **{
-            f"median_sample_{name}": round(median(row[index] for row in frame_details), 2) if frame_details else None
-            for index, name in enumerate(("gpu_ms", "copy_back_ms", "copy_back_mb", "draws", "missing_pipeline_draws"))
-        },
+        "median_sample_gpu_ms": detail_medians["gpu_wait_ms"],  # Legacy name.
+        **{f"median_sample_{key}": value for key, value in detail_medians.items()},
     }
 
 

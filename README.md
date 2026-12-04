@@ -41,7 +41,7 @@ Warm each profile once. Then run the same save and outdoor route for at least th
 py -3 scripts/g14.py summarize 'D:\ViceCitadel\runs\…\logs\minivi-play-….log'
 ```
 
-The summary samples private commit, resident process RAM, dedicated and shared GPU memory, DXGI budget pressure, FPS, and CPU preparation time. It discards boot, menus, and the first 15 seconds after MiniVI detects sustained gameplay. Its peaks are sampled, and its frame-time values are upstream window averages. A [PresentMon](https://github.com/GameTechDev/PresentMon) capture of the same route can show per-frame tail latency. Compare image quality and check for stalls, crashes, and driver resets before adopting a memory-saving profile.
+The summary samples private commit, resident process RAM, dedicated and shared GPU memory, DXGI budget pressure, FPS, and CPU preparation time. By default it skips the first 15 seconds after MiniVI detects sustained gameplay and excludes frame-rate windows below 200 draws per frame. Its peaks are sampled, and its frame-time values are upstream window averages. A [PresentMon](https://github.com/GameTechDev/PresentMon) capture of the same route can show per-frame tail latency. Compare image quality and check for stalls, crashes, and driver resets before adopting a memory-saving profile.
 
 ## Americas Launcher
 
@@ -92,7 +92,7 @@ integrated GPU, set `VICTORY_ADAPTER` to the matching model suffix.
    if geometry flickers again, audio stalls, or shared GPU memory climbs.
 
 Save `game.log` from each run before starting the next. Compare FPS, CPU
-preparation, GPU time, copy-back time and volume, and peak shared GPU memory.
+preparation, submission waits for the GPU, copy-back time and volume, and peak shared GPU memory.
 `relay_started` confirms the worker ran. `copy_queue_fallback` reports that
 the runner tried the copy queue and had to fall back. Aperture pressure events
 show when the driver memory limit forced early retirement of GPU work.
@@ -104,6 +104,22 @@ PowerShell, the executable is `& .\target\release\victory.exe` in the custom
 runner checkout. Keep `VICTORY_CACHE_DIR` in sync if you set a custom cache
 path. The warmer can build only pipelines the runner has recorded in that
 cache.
+
+### Prologue texture pacing
+
+Keep the working relay, memory, and lighting settings. In **Launch Options →
+Environment variables** append the
+[texture time budget](profiles/americas-g14-prologue-texture-budget.txt).
+The current executable already supports it. It starts with a 12 ms per-frame
+budget for the optional texture queue's upload loops. The existing catch-up
+logic can raise it when memory has room, and required texture bakes keep
+their own budgets. Some surfaces can take longer to appear when streaming.
+
+Compare after the same part of the prison has visually settled. Use
+`summarize game.log --warmup 60` to check FPS and CPU preparation, and keep
+the startup summary to check peak shared GPU memory and minimum commit headroom.
+`median_sample_gpu_wait_ms` is time the submitter spent waiting, which can be
+near zero while the GPU has work queued.
 
 ### Startup crashes and logging
 
