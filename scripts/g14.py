@@ -12,6 +12,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream" / "minivi"
+STARTUP_PROFILE = ROOT / "profiles" / "americas-g14-low-memory.txt"
 PROFILES = {
     "baseline": (),
     "streaming-1024": (
@@ -30,25 +31,30 @@ MEMORY_KEYS = (
     "private_commit_mb", "commit_left_mb", "free_ram_mb", "total_ram_mb",
 )
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+")
+ANSI_SGR = re.compile(r"\x1b\[[\d;]*m")
 GPU_MODULE = "victory_gpu::host"
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
 
 
-def summarize(lines, warmup):
-    """Use the first gameplay latch and report sampled memory extrema."""
+def summarize(lines, warmup, *, include_startup=False):
+    """Report sampled memory extrema for gameplay or the entire run."""
     memory = []
     pace = []
     use_ratios = []
     gameplay = None
     for line in lines:
+        line = ANSI_SGR.sub("", line)
         stamp = TIMESTAMP.match(line)
         if not stamp or f" {GPU_MODULE}" not in line:
             continue
         if "telemetry: gameplay phase started" in line:
             if gameplay is None:
-                gameplay = datetime.fromisoformat(stamp[0])
+                gameplay = datetime.fromisoformat(stamp[0].replace("Z", "+00:00"))
             continue
-        if gameplay is None or datetime.fromisoformat(stamp[0]) < gameplay + timedelta(seconds=warmup):
+        if not include_startup and (
+            gameplay is None
+            or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
+        ):
             continue
         if "telemetry: memory telemetry" in line:
             fields = dict(re.findall(r"\b([a-z_]+)=(\d+)\b", line))
@@ -61,7 +67,7 @@ def summarize(lines, warmup):
             pace.append(tuple(map(float, sample.groups())))
     return {
         "gameplay_detected": gameplay is not None,
-        "warmup_seconds_excluded": warmup,
+        "warmup_seconds_excluded": 0 if include_startup else warmup,
         "memory_samples": len(memory),
         "frame_rate_samples": len(pace),
         "sampled_peak_mib": {
@@ -81,7 +87,11 @@ def summarize(lines, warmup):
 
 def runtime_command(runtime, title, profile):
     command = [str(runtime), "play", str(title), "--series-s", "--dlss", "off", "--fps", "30"]
-    for setting in (*COMMON_SETTINGS, *PROFILES[profile]):
+    if profile == "startup-low-memory":
+        settings = STARTUP_PROFILE.read_text(encoding="utf-8").splitlines()
+    else:
+        settings = PROFILES[profile]
+    for setting in dict.fromkeys((*COMMON_SETTINGS, *settings)):
         command.extend(("--set", setting))
     return command
 
@@ -121,7 +131,9 @@ def launch(args):
 
     runtime = UPSTREAM / "target" / "release" / "MiniVI.exe"
     if not runtime.is_file():
-        raise ValueError("Build the pinned MiniVI release first using the README commands.")
+        runtime = ROOT / "target" / "release" / "victory.exe"
+        if not runtime.is_file():
+            raise ValueError("Build the pinned MiniVI release first using the README commands.")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
     home = state / "runs" / f"{run_id}-{args.profile}"
     home.mkdir(parents=True)
@@ -138,12 +150,16 @@ def main():
     commands = cli.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="Run the pinned Windows build")
     run.add_argument("--title", required=True, type=Path, help="Path to the locally supplied title executable")
-    run.add_argument("--profile", choices=PROFILES, default="baseline")
+    run.add_argument("--profile", choices=(*PROFILES, "startup-low-memory"), default="baseline")
     run.add_argument("--adapter", help="Optional DXGI adapter name substring, such as 6800S")
     run.add_argument("--state", type=Path, help="Default: %%LOCALAPPDATA%%/ViceCitadel")
     report = commands.add_parser("summarize", help="Summarize one MiniVI play log")
     report.add_argument("log", type=Path)
     report.add_argument("--warmup", type=int, default=15, help="Seconds after detected gameplay to exclude")
+    report.add_argument(
+        "--include-startup", action="store_true",
+        help="Keep all samples, including runs that crashed before gameplay",
+    )
     args = cli.parse_args()
 
     try:
@@ -152,10 +168,15 @@ def main():
         if args.warmup < 0:
             cli.error("--warmup must be zero or greater")
         with args.log.open(encoding="utf-8", errors="replace") as log:
-            summary = summarize(log, args.warmup)
+            summary = summarize(log, args.warmup, include_startup=args.include_startup)
         print(json.dumps(summary, indent=2))
         if not summary["memory_samples"] or not summary["frame_rate_samples"]:
-            print("Insufficient gameplay telemetry after warmup.", file=sys.stderr)
+            message = (
+                "Insufficient memory or frame-rate samples in this log."
+                if args.include_startup else
+                "Insufficient gameplay telemetry after warmup. Use --include-startup for an early crash."
+            )
+            print(message, file=sys.stderr)
             return 2
     except (KeyError, OSError, subprocess.CalledProcessError, ValueError) as error:
         cli.error(str(error))

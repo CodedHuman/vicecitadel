@@ -27,8 +27,9 @@ The launcher requests the Series S profile at 720p internal resolution, capped a
 | `baseline` | MiniVI's automatic DXGI memory budgeting and pinned upstream defaults |
 | `streaming-1024` | On-demand tiled texture residency, including eligible large 2D textures, with the largest staged mip capped at 1024 pixels. Check for texture pop-in, black surfaces, and blurred detail. |
 | `buffer-768` | Cap the card-resident buffer cache at 768 MiB vs. MiniVI's 1024 MiB low-VRAM default in this mode. Check for increased CPU preparation, uploads, or stutter. |
+| `startup-low-memory` | Apply the G14 startup preset's texture, staging and worker limits to the terminal runner. Use this to investigate an early out-of-memory crash. |
 
-Add `--profile streaming-1024` or `--profile buffer-768` to the run command. Every launch gets a fresh settings home, each profile warms its own shader cache, and the profiles share title data and saves. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
+Select a profile with `--profile`. Every launch gets a fresh settings home, each profile warms its own shader cache, and the profiles share title data and saves. Files default to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` if that drive has more room for caches. Keep the title files outside the repository.
 
 Warm each profile once. Then run the same save and outdoor route for at least three minutes per profile while plugged in, with the same GPU mode, AMD driver, and power profile. Keep the game in the foreground and leave the in-game settings alone. Exit normally and use the log path printed by MiniVI.
 
@@ -48,17 +49,26 @@ and installs its native executable at `target\release\victory.exe`. Then set
 your game executable in the launcher, choose **Xbox Series S** for the G14,
 and select **Launch Game**.
 
-The launcher calls MiniVI's native `run` command. Settings entered as environment
-variables under the runner's **Launch Options** apply to that run. For a first
-G14 run, leave ray tracing and frame generation off and add these options:
+Americas Launcher calls MiniVI's native `run` command, which skips the `play`
+command's memory and rendering defaults. For the G14, copy the
+[low-memory preset](profiles/americas-g14-low-memory.txt) into the runner's
+**Launch Options → Environment variables**. Use **Xbox Series S**, and leave
+extra launch arguments empty. The preset works with the existing ViceCitadel
+executable. Keep your current settings somewhere if you want to compare them.
+Check that the log names your Radeon RX 6700S or RX 6800S. If it picks the
+integrated GPU, set `VICTORY_ADAPTER` to the matching model suffix.
 
-```text
-VICTORY_NO_WATCHDOG=0
-VICTORY_LOG=info
+After a crash, copy the launcher's game log before the next run overwrites it.
+From the updated ViceCitadel checkout, include startup samples in the summary:
+
+```powershell
+py -3 scripts/g14.py summarize "$env:LOCALAPPDATA\AmericasLauncher\logs\game.log" --include-startup
 ```
 
-Use the launcher's log for this run. To collect comparable memory and pacing
-samples across the three ViceCitadel benchmark profiles, use the Python
-benchmark command above. Keep the title files outside the runner checkout.
+For a different launcher log location, pass your saved copy. The summary may
+have no samples if the crash occurs before MiniVI's first report. The exact
+failure line and exit code are useful in either case. See the
+[startup investigation notes](docs/upstream.md#startup-memory-and-rendering)
+for interpreting the results.
 
 [Americas Launcher's custom runner configuration](https://github.com/isaac-btw/AmericasLauncher/blob/48d5a68/src/AmericasLauncher/Data/runners.json)
