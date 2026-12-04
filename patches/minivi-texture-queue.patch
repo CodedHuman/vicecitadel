@@ -1,0 +1,41 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 0577932..b030e1c 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -2133,7 +2133,9 @@ fn host_texture_left_out() {
+ /// which order (no host heap needed, so it is tested without one).
+ #[derive(Default)]
+ pub(crate) struct TextureQueue {
+-    slots: std::collections::BTreeMap<u32, Waiting>,
++    // Slot lookups run under the mutex, both for descriptor writes and for
++    // each due slot in a streaming pass. Only by_due needs tree ordering.
++    slots: super::FastMap<u32, Waiting>,
+     /// Secondary index ordered by `(due_frame, slot_index)` so
+     /// [`TextureQueue::due_and_census`] visits only slots with `due <= frame`
+     /// instead of scanning all queued entries under the mutex.
+@@ -3682,13 +3684,18 @@ impl HostHeap {
+     /// look): for the card accounting line
+     /// (`crate::resource::card_accounting`).
+     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
+-        let textures = self.queue(super::queue_site::OTHER);
+-        textures
+-            .slots
+-            .iter()
+-            .filter(|(_, w)| w.due <= frame)
+-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
+-            .collect()
++        let mut due: Vec<_> = {
++            let textures = self.queue(super::queue_site::OTHER);
++            textures
++                .slots
++                .iter()
++                .filter(|(_, w)| w.due <= frame)
++                .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
++                .collect()
++        };
++        // Accounting uses the first slot it finds for each texture address.
++        due.sort_unstable_by_key(|&(index, _)| index);
++        due
+     }
+ 
+     /// The texture view of title slot `index` (as handed out with `write`)
