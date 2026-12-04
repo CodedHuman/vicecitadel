@@ -1,0 +1,107 @@
+diff --git a/crates/victory-gpu/src/tiles.rs b/crates/victory-gpu/src/tiles.rs
+index 23d5be0..e00c9a3 100644
+--- a/crates/victory-gpu/src/tiles.rs
++++ b/crates/victory-gpu/src/tiles.rs
+@@ -59,10 +59,33 @@ use crate::host::host;
+ /// The card's tile: 64 KiB.
+ const TILE: u64 = 64 << 10;
+ 
+-/// Tiles in one heap of the pool (64 MiB). The largest level given is a
+-/// 4096x4096 one of one byte a texel: 256 tiles.
++/// Default and maximum tile heap capacity (64 MiB). A mip must fit within
++/// one heap, even when the preferred capacity is smaller.
+ const HEAP_TILES: u32 = 1024;
+ 
++fn preferred_heap_tiles(value: Option<&str>) -> u32 {
++    match value.map(str::trim) {
++        Some("16") => 256,
++        Some("32") => 512,
++        _ => HEAP_TILES,
++    }
++}
++
++fn heap_capacity(count: u32, preferred: u32) -> u32 {
++    count.next_power_of_two().max(preferred)
++}
++
++fn new_heap_capacity(count: u32) -> u32 {
++    static PREFERRED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    let preferred = *PREFERRED.get_or_init(|| {
++        let value = std::env::var("VICTORY_TILE_HEAP_MB").ok();
++        let tiles = preferred_heap_tiles(value.as_deref());
++        tracing::info!(mib = (u64::from(tiles) * TILE) >> 20, "preferred tiled texture heap size (VICTORY_TILE_HEAP_MB)");
++        tiles
++    });
++    heap_capacity(count, preferred)
++}
++
+ /// Since the start, or now: such textures alive; the bytes all their
+ /// levels would take; the bytes of the tiles given to them; the bytes of
+ /// the pool's heaps; such textures made in all; levels given; calls of
+@@ -244,6 +267,7 @@ pub(crate) fn free_room() -> u64 {
+ /// order, no two touching.
+ struct Heap {
+     heap: ID3D12Heap,
++    tiles: u32,
+     free: Vec<(u32, u32)>,
+ }
+ 
+@@ -283,8 +307,10 @@ fn take_inner(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option
+             if !allow_new_heap {
+                 return None;
+             }
++            let tiles = new_heap_capacity(count);
++            let bytes = u64::from(tiles) * TILE;
+             let desc = D3D12_HEAP_DESC {
+-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
++                SizeInBytes: bytes,
+                 Properties: D3D12_HEAP_PROPERTIES {
+                     Type: D3D12_HEAP_TYPE_DEFAULT,
+                     ..Default::default()
+@@ -313,9 +339,10 @@ fn take_inner(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option
+             }
+             let fresh = Heap {
+                 heap,
+-                free: vec![(0, HEAP_TILES)],
++                tiles,
++                free: vec![(0, tiles)],
+             };
+-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
++            STATS[3].fetch_add(bytes, Ordering::Relaxed);
+             match pool.iter().position(Option::is_none) {
+                 Some(index) => {
+                     pool[index] = Some(fresh);
+@@ -365,10 +392,10 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
+         }
+     }
+     h.free = joined;
+-    let all_free = h.free_tiles() == HEAP_TILES;
+-    if all_free && pool.iter().flatten().count() > 1 {
++    let tiles = h.tiles;
++    if h.free_tiles() == tiles && pool.iter().flatten().count() > 1 {
+         pool[index] = None;
+-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
++        STATS[3].fetch_sub(u64::from(tiles) * TILE, Ordering::Relaxed);
+         STATS[8].fetch_add(1, Ordering::Relaxed);
+     }
+ }
+@@ -2063,6 +2090,19 @@ void look() {
+         }
+     }
+ 
++    #[test]
++    fn new_tile_heaps_grow_to_fit_large_mips() {
++        let small = preferred_heap_tiles(Some("16"));
++        assert_eq!(heap_capacity(1, small), 256);
++        assert_eq!(heap_capacity(256, small), 256);
++        assert_eq!(heap_capacity(257, small), 512);
++        assert_eq!(heap_capacity(513, small), HEAP_TILES);
++        assert_eq!(preferred_heap_tiles(Some("32")), 512);
++        assert_eq!(preferred_heap_tiles(Some("64")), HEAP_TILES);
++        assert_eq!(preferred_heap_tiles(Some("0")), HEAP_TILES);
++        assert_eq!(preferred_heap_tiles(None), HEAP_TILES);
++    }
++
+     #[test]
+     fn floor_scales_under_9_gib_and_respects_override() {
+         const GIB: u64 = 1 << 30;

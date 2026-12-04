@@ -7,14 +7,8 @@ A Windows baseline for testing GTA VI compatibility-layer performance on the 202
 On Windows 11, use Git, Python 3.10+, Rustup, and Visual Studio Build Tools with the C++ desktop workload and Windows SDK. Run from the ViceCitadel checkout in PowerShell.
 
 ```powershell
-git submodule update --init
-Push-Location upstream/minivi
-try {
-    cargo build --locked --release --bin MiniVI --target-dir target
-    if ($LASTEXITCODE -ne 0) { throw "MiniVI build failed" }
-} finally {
-    Pop-Location
-}
+cargo +stable-x86_64-pc-windows-msvc build --release --workspace
+if ($LASTEXITCODE -ne 0) { throw "ViceCitadel build failed" }
 py -3 scripts/g14.py run --title 'D:\Title\title.exe'
 ```
 
@@ -49,7 +43,8 @@ In Americas Launcher, open **Settings → Custom Runners**, enter
 `https://github.com/CodedHuman/vicecitadel` (without `.git`), and save it.
 Select that runner and use **Update Source → Build**, or **Install / Update**
 if the launcher combines the two. The build checks out the pinned MiniVI source
-and installs its native executable at `target\release\victory.exe`. Then set
+and builds it with the [tile heap patch](patches/minivi-tile-heaps.patch). It
+installs the native executable at `target\release\victory.exe`. Then set
 your game executable in the launcher, choose **Xbox Series S** for the G14,
 and select **Launch Game**.
 
@@ -120,6 +115,22 @@ Compare after the same part of the prison has visually settled. Use
 the startup summary to check peak shared GPU memory and minimum commit headroom.
 `median_sample_gpu_wait_ms` is time the submitter spent waiting, which can be
 near zero while the GPU has work queued.
+
+### Memory build and smaller texture heaps
+
+Use **Update Source → Build** and run the same prison section with your
+working settings. The new build splits large title-memory pools on Windows
+and caps growth of cached descriptor views. It reports section splitting as
+`VICTORY_SECTION_MB` in the log.
+
+Then append the [small texture heap setting](profiles/americas-g14-prologue-small-heaps.txt)
+and run the route again. It makes new tiled-texture heaps start at 16 MiB
+instead of 64 MiB. Larger mips can still get up to 64 MiB, and the mip and
+lighting settings stay the same. Compare `sampled_peak_tile_heap_mib`, shared
+GPU memory, minimum commit headroom, and the time for textures to appear.
+Remove the setting to go back to 64 MiB, or try 32 MiB if the 16 MiB run
+spends more time creating or mapping heaps. The setting only affects newly
+created heaps, so restart between runs.
 
 ### Startup crashes and logging
 

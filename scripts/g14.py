@@ -44,6 +44,10 @@ MEMORY_KEYS = (
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+")
 ANSI_SGR = re.compile(r"\x1b\[[\d;]*m")
 GPU_MODULE = "victory_gpu::host"
+TILE_POOL = re.compile(
+    r"victory_gpu::tiles: textures with levels on demand: .*?, (\d+) MB of the card given to "
+    r".*?; the pool's heaps (\d+) MB"
+)
 FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
 FRAME_DETAIL = re.compile(
     r"copies (?P<buffer_copy_ms>\d+\.\d+) ms (?P<buffer_copy_mb>\d+\.\d+) MB, "
@@ -59,15 +63,23 @@ def summarize(lines, warmup, *, include_startup=False):
     memory = []
     pace = []
     frame_details = []
+    tile_pool = []
     use_ratios = []
     relay_started = False
     copy_queue_fallback = False
     aperture_trips = 0
+    sectioned_pools = 0
     gameplay = None
     for line in lines:
         line = ANSI_SGR.sub("", line)
         stamp = TIMESTAMP.match(line)
-        if not stamp or f" {GPU_MODULE}" not in line:
+        if not stamp:
+            continue
+        if "title pages split across sections to bound per-section view list" in line:
+            sectioned_pools += 1
+        is_host_line = f" {GPU_MODULE}" in line
+        tiles = TILE_POOL.search(line)
+        if not is_host_line and not tiles:
             continue
         if "telemetry: gameplay phase started" in line:
             if gameplay is None:
@@ -82,6 +94,8 @@ def summarize(lines, warmup, *, include_startup=False):
             or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
         ):
             continue
+        if tiles:
+            tile_pool.append(tuple(map(int, tiles.groups())))
         if "an aperture segment of the card's memory passed" in line:
             aperture_trips += 1
         if "telemetry: memory telemetry" in line:
@@ -108,6 +122,7 @@ def summarize(lines, warmup, *, include_startup=False):
         "relay_started": relay_started,
         "copy_queue_fallback": copy_queue_fallback,
         "aperture_pressure_events": aperture_trips,
+        "sectioned_title_pools_seen": sectioned_pools,
         "memory_samples": len(memory),
         "frame_rate_samples": len(pace),
         "sampled_peak_mib": {
@@ -119,6 +134,9 @@ def summarize(lines, warmup, *, include_startup=False):
             for key in ("free_ram_mb", "commit_left_mb")
         } if memory else {},
         "sampled_max_vram_budget_pct": round(max(use_ratios) * 100, 1) if use_ratios else None,
+        "tile_pool_samples": len(tile_pool),
+        "sampled_peak_tile_heap_mib": max((heap for _, heap in tile_pool), default=None),
+        "median_sample_unassigned_tiles_mib": median(max(0, heap - mapped) for mapped, heap in tile_pool) if tile_pool else None,
         "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
         "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
         "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
@@ -178,9 +196,9 @@ def launch(args):
     if git_revision(UPSTREAM, "HEAD") != revision:
         raise ValueError("Upstream revision differs from the repository pin. Run git submodule update --init.")
 
-    runtime = UPSTREAM / "target" / "release" / "MiniVI.exe"
+    runtime = ROOT / "target" / "release" / "victory.exe"
     if not runtime.is_file():
-        runtime = ROOT / "target" / "release" / "victory.exe"
+        runtime = UPSTREAM / "target" / "release" / "MiniVI.exe"
         if not runtime.is_file():
             raise ValueError("Build the pinned MiniVI release first using the README commands.")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
