@@ -1,0 +1,166 @@
+"""Launch a repeatable G14 run and summarize MiniVI's own telemetry."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = ROOT / "upstream" / "minivi"
+PROFILES = {
+    "baseline": (),
+    "streaming-1024": (
+        "VICTORY_LEVELS_ON_DEMAND=1",
+        "VICTORY_LEVELS_ALL=1",
+        "VICTORY_LEVELS_MAX_DIM=1024",
+    ),
+    "buffer-768": ("VICTORY_CARD_BUFFERS_MB=768",),
+}
+COMMON_SETTINGS = (
+    "VICTORY_NO_WATCHDOG=0",
+    "VICTORY_D3D12_DRED=light",
+)
+MEMORY_KEYS = (
+    "dedicated_mb", "budget_mb", "shared_mb", "working_set_mb",
+    "private_commit_mb", "commit_left_mb", "free_ram_mb", "total_ram_mb",
+)
+TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+")
+GPU_MODULE = "victory_gpu::host"
+FRAME_SAMPLE = re.compile(r": (\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) preparing:")
+
+
+def summarize(lines, warmup):
+    """Use the first gameplay latch and report sampled memory extrema."""
+    memory = []
+    pace = []
+    use_ratios = []
+    gameplay = None
+    for line in lines:
+        stamp = TIMESTAMP.match(line)
+        if not stamp or f" {GPU_MODULE}" not in line:
+            continue
+        if "telemetry: gameplay phase started" in line:
+            if gameplay is None:
+                gameplay = datetime.fromisoformat(stamp[0])
+            continue
+        if gameplay is None or datetime.fromisoformat(stamp[0]) < gameplay + timedelta(seconds=warmup):
+            continue
+        if "telemetry: memory telemetry" in line:
+            fields = dict(re.findall(r"\b([a-z_]+)=(\d+)\b", line))
+            if all(key in fields for key in MEMORY_KEYS):
+                sample = {key: int(fields[key]) for key in MEMORY_KEYS}
+                memory.append(sample)
+                if sample["budget_mb"]:
+                    use_ratios.append(sample["dedicated_mb"] / sample["budget_mb"])
+        if f" {GPU_MODULE}: " in line and (sample := FRAME_SAMPLE.search(line)):
+            pace.append(tuple(map(float, sample.groups())))
+    return {
+        "gameplay_detected": gameplay is not None,
+        "warmup_seconds_excluded": warmup,
+        "memory_samples": len(memory),
+        "frame_rate_samples": len(pace),
+        "sampled_peak_mib": {
+            key.removesuffix("_mb"): max(sample[key] for sample in memory)
+            for key in ("dedicated_mb", "shared_mb", "working_set_mb", "private_commit_mb")
+        } if memory else {},
+        "sampled_min_mib": {
+            key.removesuffix("_mb"): min(sample[key] for sample in memory)
+            for key in ("free_ram_mb", "commit_left_mb")
+        } if memory else {},
+        "sampled_max_vram_budget_pct": round(max(use_ratios) * 100, 1) if use_ratios else None,
+        "median_sample_fps": round(median(sample[0] for sample in pace), 2) if pace else None,
+        "slowest_sample_avg_ms_per_frame": max((sample[1] for sample in pace), default=None),
+        "median_sample_cpu_prepare_ms": round(median(sample[2] for sample in pace), 2) if pace else None,
+    }
+
+
+def runtime_command(runtime, title, profile):
+    command = [str(runtime), "play", str(title), "--series-s", "--dlss", "off", "--fps", "30"]
+    for setting in (*COMMON_SETTINGS, *PROFILES[profile]):
+        command.extend(("--set", setting))
+    return command
+
+
+def runtime_environment(state, home, revision, profile, adapter):
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("VICTORY_")}
+    env.update(
+        VICTORY_HOME=str(home),
+        VICTORY_DATA_DIR=str(state / "data"),
+        VICTORY_CACHE_DIR=str(state / "cache" / revision[:12] / profile),
+        VICTORY_LOG="warn,victory_gpu::host=info",
+    )
+    if adapter:
+        env["VICTORY_ADAPTER"] = adapter
+    return env
+
+
+def git_revision(directory, ref):
+    return subprocess.check_output(
+        ["git", "-C", str(directory), "rev-parse", "--verify", ref], text=True,
+    ).strip()
+
+
+def launch(args):
+    if os.name != "nt":
+        raise ValueError("Launching MiniVI requires Windows. The summarize command works on any OS.")
+    title = args.title.resolve(strict=True)
+    if not title.is_file() or title.suffix.lower() != ".exe" or title.is_relative_to(ROOT):
+        raise ValueError("--title must be a title executable outside the checkout.")
+
+    state = (args.state or Path(os.environ["LOCALAPPDATA"]) / "ViceCitadel").resolve()
+    if state.is_relative_to(ROOT) or state.is_relative_to(title.parent) or state == Path(state.anchor):
+        raise ValueError("--state must be a separate directory outside the checkout and title folder.")
+    revision = git_revision(ROOT, "HEAD:upstream/minivi")
+    if git_revision(UPSTREAM, "HEAD") != revision:
+        raise ValueError("Upstream revision differs from the repository pin. Run git submodule update --init.")
+
+    runtime = UPSTREAM / "target" / "release" / "MiniVI.exe"
+    if not runtime.is_file():
+        raise ValueError("Build the pinned MiniVI release first using the README commands.")
+    run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    home = state / "runs" / f"{run_id}-{args.profile}"
+    home.mkdir(parents=True)
+    env = runtime_environment(state, home, revision, args.profile, args.adapter)
+    if args.adapter:
+        print(f"Requested adapter: {args.adapter}. Check the resolved adapter in the log.", flush=True)
+    print(f"Run files: {home}", flush=True)
+    result = subprocess.run(runtime_command(runtime, title, args.profile), cwd=home, env=env, check=False)
+    return result.returncode
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    commands = cli.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="Run the pinned Windows build")
+    run.add_argument("--title", required=True, type=Path, help="Path to the locally supplied title executable")
+    run.add_argument("--profile", choices=PROFILES, default="baseline")
+    run.add_argument("--adapter", help="Optional DXGI adapter name substring, such as 6800S")
+    run.add_argument("--state", type=Path, help="Default: %%LOCALAPPDATA%%/ViceCitadel")
+    report = commands.add_parser("summarize", help="Summarize one MiniVI play log")
+    report.add_argument("log", type=Path)
+    report.add_argument("--warmup", type=int, default=15, help="Seconds after detected gameplay to exclude")
+    args = cli.parse_args()
+
+    try:
+        if args.command == "run":
+            return launch(args)
+        if args.warmup < 0:
+            cli.error("--warmup must be zero or greater")
+        with args.log.open(encoding="utf-8", errors="replace") as log:
+            summary = summarize(log, args.warmup)
+        print(json.dumps(summary, indent=2))
+        if not summary["memory_samples"] or not summary["frame_rate_samples"]:
+            print("Insufficient gameplay telemetry after warmup.", file=sys.stderr)
+            return 2
+    except (KeyError, OSError, subprocess.CalledProcessError, ValueError) as error:
+        cli.error(str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
