@@ -35,6 +35,8 @@ Median sampled gameplay FPS ranged from 7.55 to 7.90 across four runs on the 8 G
 
 In the three runs with persistent texture backlogs, median windows had 28,256–34,065 slots due and spent 770–881 ms holding the queue lock to collect those slots per five-second report. The texture workers and descriptor writers waited 11.6–13.6 seconds in aggregate per report. Threads can wait at the same time, so these figures are neither render-thread latency nor a forecast of FPS gains. Lowering render scale would reduce pixel work. It cannot directly reduce the descriptor scan, and the low-backlog run still reached only 7.6 FPS. Buffer preparation and readback need independent measurements.
 
+The ViceCitadel patch uses MiniVI’s existing fast hash map for slot lookups under the texture-queue mutex. It keeps the ordered due index and service priorities. In an isolated Rust benchmark with 55,000 queued slots and about 35,000 due, median scan time across three process runs fell from 3.83 ms to 0.52 ms. The benchmark excludes contention, texture upload, and GPU work and measures queue overhead only.
+
 | Reference | What transfers to Windows on the G14 |
 | --- | --- |
 | [ReVIctory through MiniVI #425](https://github.com/Androtim/MiniVI/pull/425) and [#430](https://github.com/Androtim/MiniVI/pull/430) | Skip unchanged descriptor metadata writes and keep a valid view through streaming races. Both address work or visual artifacts already visible in the current path. |

@@ -127,6 +127,14 @@ If you tried the 16 MiB heap experiment, remove `VICTORY_TILE_HEAP_MB` from
 the 64 MiB default on that executable. **Update Source → Build** installs
 the runner with the experiment removed.
 
+### Texture queue and frame pacing
+
+Save a copy of your current `target\release\victory.exe`, then use **Update Source → Build**. Keep your current Series S, relay, and graphics settings. The updated runner includes upstream fixes for incomplete texture uploads, occlusion flicker and indoor lighting, plus faster lookup of pending texture descriptors. It retains the same ordering for texture uploads. The first launch may rebuild shaders and pipelines.
+
+After a warm-up run, capture the same prison route on both executables, including the same turn toward the characters and the transition out of the cell. Use `py -3 scripts/g14.py summarize game.log --warmup 60` on each saved log. Compare rendered frame times, the texture queue’s due-lock hold time, CPU preparation, and shared GPU memory. Check character lighting, geometry flicker, texture pop-in, and audio in motion. PresentMon or PIX can show per-frame tail latency and GPU activity on the same route.
+
+The summary’s queue hold and aggregate wait fields report milliseconds per five-second log window. Aggregate wait adds time across worker threads and can exceed five seconds. Compare it alongside rendered FPS and frame times. See the [RX 6700S trace analysis](docs/upstream.md#what-the-rx-6700s-traces-say) for the initial measurements.
+
 ### Startup crashes and logging
 
 After a crash, copy the launcher's game log before the next run overwrites it.
