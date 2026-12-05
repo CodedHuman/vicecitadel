@@ -96,6 +96,7 @@ def summarize(lines, warmup, *, include_startup=False):
     gameplay = None
     runner_build = None
     split_sender_started = False
+    scene_stencil_used = False
     for line in lines:
         line = ANSI_SGR.sub("", line)
         if line.startswith("runner build "):
@@ -123,6 +124,8 @@ def summarize(lines, warmup, *, include_startup=False):
             copy_queue_fallback = True
         if "submissions are sent by a dedicated background thread" in line:
             split_sender_started = True
+        if "ambient resolve is using the scene depth texture's stencil plane" in line:
+            scene_stencil_used = True
         in_opening = gameplay is None or datetime.fromisoformat(stamp[0].replace("Z", "+00:00")) < gameplay + timedelta(seconds=warmup)
         if in_opening and f" {GPU_MODULE}: " in line and (detail := FRAME_DETAIL.search(line)):
             phase_drops.append(int(detail["missing_pipeline_draws"]))
@@ -170,6 +173,7 @@ def summarize(lines, warmup, *, include_startup=False):
         "warmup_seconds_excluded": 0 if include_startup else warmup,
         "relay_started": relay_started,
         "split_sender_started": split_sender_started,
+        "scene_stencil_used": scene_stencil_used,
         "copy_queue_fallback": copy_queue_fallback,
         "aperture_pressure_events": aperture_trips,
         "sectioned_title_pools_seen": sectioned_pools,

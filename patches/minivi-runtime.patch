@@ -11,7 +11,7 @@ index 5788569..1392e6a 100644
      // A title that relaunched itself: the old process must be gone first.
      victory_hle::modules::lifecycle::wait_for_previous();
 diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
-index 9a7992b..d21bf22 100644
+index 9a7992b..8932dc4 100644
 --- a/crates/victory-gpu/src/ambient.rs
 +++ b/crates/victory-gpu/src/ambient.rs
 @@ -1747,7 +1747,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -23,7 +23,18 @@ index 9a7992b..d21bf22 100644
  }
  
  /// Whether `Role::Miss` must run `place` + `gather` before `reflect_light`.
-@@ -2385,6 +2385,7 @@ mod tests {
+@@ -1949,6 +1949,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+                     if let (Some(stencil), Some((st_root, place_st, gather_st))) =
+                         (views.stencil, pass.stencil.as_ref())
+                     {
++                        static LOGGED: std::sync::Once = std::sync::Once::new();
++                        LOGGED.call_once(|| {
++                            tracing::info!(target: "victory_gpu::host", "ambient resolve is using the scene depth texture's stencil plane");
++                        });
+                         l.SetComputeRootSignature(st_root);
+                         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                         l.SetComputeRootDescriptorTable(1, views.depth);
+@@ -2385,6 +2389,7 @@ mod tests {
          assert!(gathered_points_fresh(42, 42));
          assert!(gathered_points_fresh(41, 42));
          assert!(!gathered_points_fresh(40, 42));
@@ -31,13 +42,12 @@ index 9a7992b..d21bf22 100644
      }
  
      #[test]
-@@ -2410,6 +2411,118 @@ mod tests {
+@@ -2410,6 +2415,117 @@ mod tests {
          }
      }
  
 +    #[test]
 +    fn scene_stencil_srv_reads_distinct_depth_resources_on_warp() {
-+        use std::mem::ManuallyDrop;
 +        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 +        use windows::Win32::Graphics::Dxgi::Common::{
 +            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
@@ -65,7 +75,7 @@ index 9a7992b..d21bf22 100644
 +            let device = device.unwrap();
 +            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
 +            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-+                pRootSignature: ManuallyDrop::new(Some(root.clone())),
++                pRootSignature: std::mem::transmute_copy(&root),
 +                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
 +                ..Default::default()
 +            }).unwrap();
@@ -718,7 +728,7 @@ index 86b4e91..efbbd5b 100644
          let mut deferred = self.deferred();
          for (upload, _, _) in &claimed {
 diff --git a/crates/victory-gpu/src/host/heap_order.rs b/crates/victory-gpu/src/host/heap_order.rs
-index 87c8ec1..ea4a72e 100644
+index 87c8ec1..9045073 100644
 --- a/crates/victory-gpu/src/host/heap_order.rs
 +++ b/crates/victory-gpu/src/host/heap_order.rs
 @@ -51,17 +51,58 @@ pub(crate) fn push(open: Open<'static, Pass>, refreshes: &[aside::Refresh]) {
@@ -788,7 +798,7 @@ index 87c8ec1..ea4a72e 100644
      (steps, bytes)
  }
  
-@@ -78,13 +119,39 @@ pub(crate) fn take_into(first: &HostList) {
+@@ -78,8 +119,9 @@ pub(crate) fn take_into(first: &HostList) {
      if taken.items.is_empty() {
          return;
      }
@@ -800,8 +810,11 @@ index 87c8ec1..ea4a72e 100644
      STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
      STATS[4].fetch_add(bytes, Ordering::Relaxed);
      first.deferred().prepend_refreshes(steps);
+@@ -97,3 +139,28 @@ pub(crate) fn line() {
+         bytes as f64 / 1e6
+     );
  }
- 
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -826,10 +839,6 @@ index 87c8ec1..ea4a72e 100644
 +        assert_eq!(spans, [(true, 0, 64), (true, 96, 32), (false, 0, 96)]);
 +    }
 +}
-+
- /// Logs periodic statistics when enabled.
- pub(crate) fn line() {
-     if !on() {
 diff --git a/crates/victory-gpu/src/host/parts.rs b/crates/victory-gpu/src/host/parts.rs
 index cc7ce47..c76a07f 100644
 --- a/crates/victory-gpu/src/host/parts.rs
