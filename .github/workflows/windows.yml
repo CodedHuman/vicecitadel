@@ -33,7 +33,7 @@ jobs:
             throw 'Patched source or launcher runner missing'
           }
           Push-Location $source[0].FullName
-          foreach ($pattern in @('sparse_readback_snapshot', 'queued_heap_passes_fold', 'scene_stencil_srv', 'miss_reuses_gathered_points', 'diffuse_probe_outlier_and_core_shaders_compile')) {
+          foreach ($pattern in @('sparse_readback_snapshot', 'snapshot_copy_batches', 'copies_cut_into_jobs', 'queued_heap_passes_fold', 'scene_stencil_srv', 'miss_reuses_gathered_points', 'diffuse_probe_outlier_and_core_shaders_compile')) {
             cargo test --locked -p victory-gpu $pattern -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

@@ -1029,7 +1029,7 @@ index edcefef..1175912 100644
      fn missed_wait_skips_repeat_frames_for_non_screen_only() {
          let mut world = Pending::new(Vec::new(), None);
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index 45eea90..ca1838a 100644
+index 45eea90..709e9cb 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
 @@ -150,9 +150,9 @@ pub(crate) struct Shadow {
@@ -1045,6 +1045,15 @@ index 45eea90..ca1838a 100644
      /// Held shared on affected stripes while pieces of the copy are landed
      /// (`crate::land`), and exclusively on stale stripes while title bytes go
      /// in under shader writes ([`Shadow::merge_under_writes`]), which takes
+@@ -1325,7 +1325,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
+ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+     let bytes: usize = copies.iter().map(|c| c.2).sum();
+     if bytes > 4 << 20 {
+-        wide(copy_jobs(copies, false));
++        copy_snapshot_batch(&copies, bytes, false);
+         return;
+     }
+     for (src, dst, len) in copies {
 @@ -1823,29 +1823,37 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
  /// `[from, to)` without the ranges of `skip`, in order.
  fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -1235,7 +1244,118 @@ index 45eea90..ca1838a 100644
      v.clear();
      v
  }
-@@ -3199,6 +3325,15 @@ pub(crate) fn back_line(frames: f64) {
+@@ -2947,19 +3073,21 @@ static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+ /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
+ /// Nothing to do without the switch.
+ pub(crate) fn take_snapshots() {
+-    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
++    let mut snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+     if snaps.is_empty() {
+         return;
+     }
+-    // Streaming stores evict snapshots from L2/L3 cache right before `find_all`
+-    // and `copy_back_with` read them back, so keep cached copies by default and
+-    // reserve non-temporal streaming for `VICTORY_RYZEN_PREP=1` on large batches.
+-    #[cfg(target_arch = "x86_64")]
+-    let stream = crate::asked_for!("VICTORY_RYZEN_PREP")
+-        && snaps.iter().map(|s| s.2).sum::<usize>() >= 10 << 20;
+-    #[cfg(not(target_arch = "x86_64"))]
+-    let stream = false;
+-    wide(copy_jobs(snaps, stream));
++    let bytes = snaps.iter().map(|&(_, _, len)| len).sum();
++    // Retain the current cached/non-temporal store policy while changing
++    // how the work is given to the existing helpers.
++    let stream = cfg!(target_arch = "x86_64") && crate::asked_for!("VICTORY_RYZEN_PREP") && bytes >= 10 << 20;
++    copy_snapshot_batch(&snaps, bytes, stream);
++
++    snaps.clear();
++    let mut pending = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
++    if pending.is_empty() && pending.capacity() < snaps.capacity() {
++        *pending = snaps;
++    }
+ }
+ 
+ /// Copies `len` bytes using AVX2 non-temporal stores (`VMOVNTDQ`).
+@@ -3032,39 +3160,50 @@ unsafe fn copy_snapshot(src: *const u8, dst: *mut u8, len: usize, stream: bool)
+     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+ }
+ 
+-/// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
+-/// bytes each: long ones cut, short ones together.
+-fn copy_jobs(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
+-    let mut jobs: Vec<Job> = Vec::new();
+-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+-    let mut bytes = 0;
+-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
+-        let group = std::mem::take(group);
+-        if !group.is_empty() {
+-            jobs.push(Box::new(move || {
+-                for (src, dst, len) in group {
+-                    // SAFETY: the caller's ranges: a host copy's mapping and
+-                    // its snapshot, which do not overlap.
+-                    unsafe { copy_snapshot(src as *const u8, dst as *mut u8, len, stream) };
+-                }
+-            }));
++/// Copies already committed, disjoint destination ranges. Keep the input
++/// ranges borrowed and put only a range index and offset at each job
++/// boundary, so no per-job vector or boxed work item is needed.
++fn copy_snapshot_batch(copies: &[(usize, usize, usize)], bytes: usize, stream: bool) {
++    let copy = |(src, dst, _), from, to| {
++        if from < to {
++            // SAFETY: the caller owns the disjoint ranges. The job's portion
++            // lies entirely inside the source mapping and committed destination.
++            unsafe { copy_snapshot((src + from) as *const u8, (dst + from) as *mut u8, to - from, stream) };
+         }
+     };
+-    for (src, dst, len) in copies {
++    if bytes <= WIDE_JOB {
++        for &range in copies {
++            copy(range, 0, range.2);
++        }
++        return;
++    }
++    let jobs = bytes.div_ceil(WIDE_JOB);
++    let mut boundaries = Vec::with_capacity(jobs + 1);
++    boundaries.push((0, 0));
++    let mut room = WIDE_JOB;
++    for (index, &(_, _, len)) in copies.iter().enumerate() {
+         let mut at = 0;
+-        while at < len {
+-            let n = (WIDE_JOB - bytes).min(len - at);
+-            group.push((src + at, dst + at, n));
+-            at += n;
+-            bytes += n;
+-            if bytes >= WIDE_JOB {
+-                flush(&mut group, &mut jobs);
+-                bytes = 0;
+-            }
++        while len - at >= room {
++            at += room;
++            boundaries.push((index, at));
++            room = WIDE_JOB;
+         }
++        room -= len - at;
+     }
+-    flush(&mut group, &mut jobs);
+-    jobs
++    // When the last job ended exactly on its last byte it already has an
++    // end boundary. Otherwise the sentinel includes the final partial job.
++    if boundaries.len() == jobs {
++        boundaries.push((copies.len(), 0));
++    }
++    wide_each_scoped(jobs, 1, &|lo, hi| {
++        for j in lo..hi {
++            let (first, start) = boundaries[j];
++            let (last, end) = boundaries[j + 1];
++            for (index, &range) in copies.iter().enumerate().take(last + 1).skip(first) {
++                copy(range, if index == first { start } else { 0 }, if index == last { end } else { range.2 });
++            }
++        }
++    });
+ }
+ 
+ /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
+@@ -3199,11 +3338,20 @@ pub(crate) fn back_line(frames: f64) {
          mb(c[1]),
          mb(c[4]),
      );
@@ -1251,7 +1371,43 @@ index 45eea90..ca1838a 100644
  }
  
  #[cfg(test)]
-@@ -4984,46 +5119,36 @@ impl Shadow {
+ mod wide_tests {
+-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
++    use super::{Job, PIECE, WIDE_JOB, copy_snapshot_batch, find_pieces, wide};
+     use std::sync::Arc;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+@@ -3352,12 +3500,26 @@ mod wide_tests {
+         // Ranges of the buffer, each to the same offsets of the other.
+         let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
+         let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+-        let jobs = copy_jobs(copies, false);
+-        assert!(jobs.len() >= 3);
+-        wide(jobs);
++        copy_snapshot_batch(&copies, len, false);
+         assert!(src == dst);
+     }
+ 
++    #[test]
++    fn snapshot_copy_batches_keep_gaps_and_handle_exact_job_boundaries() {
++        let len = 2 * WIDE_JOB + 8;
++        let src: Vec<_> = (0..len).map(|i| (i / 11) as u8).collect();
++        for total in [0, 3, WIDE_JOB, WIDE_JOB + 1, 2 * WIDE_JOB, 2 * WIDE_JOB + 1] {
++            let head = total.min(13);
++            let mut dst = vec![0xfd; len];
++            let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
++            copy_snapshot_batch(&[(s, d, head), (s, d, 0), (s + head + 4, d + head + 4, total - head)], total, false);
++            assert_eq!(&dst[..head], &src[..head]);
++            assert_eq!(&dst[head..head + 4], &[0xfd; 4]);
++            assert_eq!(&dst[head + 4..total + 4], &src[head + 4..total + 4]);
++            assert!(dst[total + 4..].iter().all(|&u| u == 0xfd));
++        }
++    }
++
+     /// The pieces found on several threads are the ones a walk piece by
+     /// piece finds, for copies that start anywhere in a 64 KiB piece of
+     /// title memory and ranges that start and end anywhere.
+@@ -4984,46 +5146,36 @@ impl Shadow {
              self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
          }
          // Dispatches declare the same ranges thousands of times.
@@ -1313,7 +1469,7 @@ index 45eea90..ca1838a 100644
              // Piece by piece, and only the pieces not known current. A
              // piece the part holds whole is current from now on; of a
              // piece it holds partly only the part's bytes are taken, as
-@@ -5068,7 +5193,7 @@ impl Shadow {
+@@ -5068,7 +5220,7 @@ impl Shadow {
          for (from, to) in parts {
              if from < to {
                  // SAFETY: the copy's mapping and the snapshot's allocation
@@ -1322,7 +1478,7 @@ index 45eea90..ca1838a 100644
                  unsafe {
                      copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
                  }
-@@ -5333,7 +5458,8 @@ impl Shadow {
+@@ -5333,7 +5485,8 @@ impl Shadow {
              // the snapshot's.)
              kept.0.clear();
          }
@@ -1332,7 +1488,7 @@ index 45eea90..ca1838a 100644
              give_back(bytes);
          }
      }
-@@ -6732,7 +6858,8 @@ impl Shadow {
+@@ -6732,7 +6885,8 @@ impl Shadow {
              // refresh writes; the lock keeps the landing out.
              unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
          } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1342,7 +1498,7 @@ index 45eea90..ca1838a 100644
              unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
          }
          self.changed(from, to);
-@@ -7181,7 +7308,7 @@ impl Shadow {
+@@ -7181,7 +7335,7 @@ impl Shadow {
          crate::land::spent(crate::land::stat::LOCK, waiting);
          // The snapshot's memory stays where it is until the range is done
          // with (`copy_back_done`), which comes after this.
@@ -1351,7 +1507,7 @@ index 45eea90..ca1838a 100644
              return 0;
          };
          // SAFETY: inside the copy's mapping (checked above), which only the
-@@ -8420,7 +8547,69 @@ pub(crate) fn exact_line(frames: f64) {
+@@ -8420,7 +8574,69 @@ pub(crate) fn exact_line(frames: f64) {
  
  #[cfg(test)]
  mod snapshot_copy_tests {
