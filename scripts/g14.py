@@ -16,7 +16,6 @@ STARTUP_PROFILE = ROOT / "profiles" / "americas-g14-low-memory.txt"
 SPEED_PROFILE = ROOT / "profiles" / "americas-g14-prologue-speed.txt"
 LIGHTING_PROFILE = ROOT / "profiles" / "americas-g14-prologue-lighting.txt"
 OVERLAP_PROFILE = ROOT / "profiles" / "americas-g14-prologue-overlap.txt"
-SPLIT_PROFILE = ROOT / "profiles" / "americas-g14-prologue-split.txt"
 PROLOGUE_SETTINGS = (STARTUP_PROFILE, SPEED_PROFILE, LIGHTING_PROFILE)
 STARTUP_PROFILES = {
     "startup-low-memory": (STARTUP_PROFILE,),
@@ -24,7 +23,6 @@ STARTUP_PROFILES = {
     "prologue-lighting": (STARTUP_PROFILE, LIGHTING_PROFILE),
     "prologue-reference": PROLOGUE_SETTINGS,
     "prologue-overlap": (*PROLOGUE_SETTINGS, OVERLAP_PROFILE),
-    "prologue-split": (*PROLOGUE_SETTINGS, OVERLAP_PROFILE, SPLIT_PROFILE),
 }
 PROFILES = {
     "baseline": (),
@@ -72,6 +70,7 @@ CARD_CLOCK = re.compile(
 SUBMISSION_LOCK = re.compile(r"ahead of these (\d+\.\d+) waiting for the submission lock")
 HOIST = re.compile(r"thin upload order: (\d+) uploads queued, (\d+) claimed ahead")
 EARLY_STAGING = re.compile(r"texture staging before refresh reserved=(\d+) bytes=(\d+) streaming_deferrals=(\d+)")
+SPARSE_SNAPSHOT = re.compile(r"live sparse CPU readback snapshots reserved_mib=([\d.]+) committed_mib=([\d.]+)")
 
 
 def summarize(lines, warmup, *, include_startup=False):
@@ -86,6 +85,7 @@ def summarize(lines, warmup, *, include_startup=False):
     submission_lock_samples = []
     hoist_samples = []
     staging_samples = []
+    sparse_snapshots = []
     phase_drops = []
     use_ratios = []
     relay_started = False
@@ -142,6 +142,8 @@ def summarize(lines, warmup, *, include_startup=False):
             hoist_samples.append(int(hoist[2]) / int(hoist[1]) * 100)
         if staging:
             staging_samples.append(tuple(map(int, staging.groups())))
+        if sparse := SPARSE_SNAPSHOT.search(line):
+            sparse_snapshots.append(tuple(map(float, sparse.groups())))
         if "an aperture segment of the card's memory passed" in line:
             aperture_trips += 1
         if "telemetry: memory telemetry" in line:
@@ -197,6 +199,11 @@ def summarize(lines, warmup, *, include_startup=False):
         "median_sample_uploads_claimed_ahead_pct": round(median(hoist_samples), 2) if hoist_samples else None,
         "median_sample_early_texture_staging_mib": round(median(data[1] for data in staging_samples) / (1 << 20), 2) if staging_samples else None,
         "median_sample_streaming_refresh_deferrals": median(data[2] for data in staging_samples) if staging_samples else None,
+        "sparse_snapshot_samples": len(sparse_snapshots),
+        "median_live_sparse_snapshot_mib": {
+            "reserved": round(median(reserved for reserved, _ in sparse_snapshots), 2),
+            "committed": round(median(committed for _, committed in sparse_snapshots), 2),
+        } if sparse_snapshots else None,
         **{
             f"median_sample_{key}": round(median(float(row[key]) for row in card_samples), 2) if card_samples else None
             for key in CARD_CLOCK.groupindex
@@ -267,7 +274,7 @@ def launch(args):
     label = f"{args.profile}-copy-queue" if args.copy_queue else args.profile
     home = state / "runs" / f"{run_id}-{label}"
     home.mkdir(parents=True)
-    cache_profile = "prologue-reference" if args.profile in ("prologue-overlap", "prologue-split") else args.profile
+    cache_profile = "prologue-reference" if args.profile == "prologue-overlap" else args.profile
     env = runtime_environment(state, home, revision, cache_profile, args.adapter)
     if args.adapter:
         print(f"Requested adapter: {args.adapter}. Check the resolved adapter in the log.", flush=True)

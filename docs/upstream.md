@@ -64,6 +64,22 @@ The local changes give concurrent fullscreen and known opening-scene passes one 
 
 Write tracking now keeps each shadow's pending GPU-write ranges sorted. Snapshot planning visits those ranges once and snapshots just the uncovered bytes, preserving the original copy-back and flight lifetimes. In a synthetic overlap case with 32 pending ranges, planning the uncovered intervals took about 66 ns per operation, down from 824 ns. This measures the interval calculation without GPU transfers or the cost of inserting ranges.
 
+### Three-run follow-up
+
+All three logs reported `c540b15-vc-a8701ae`, the Series S profile with RT off, and zero missing-pipeline draws in the opening samples. The logs do not contain opening frames. The measurements exclude the first 60 seconds after sustained gameplay was detected and filter out low-draw windows for frame timings. Minimum system commit headroom covers all sampled windows after warm-up, including pauses and menus.
+
+| Log | Median FPS | Median CPU prep | Median buffer copies | Median copy-back | Lowest commit headroom |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `game(5).log` | 8.35 | 67.8 ms | 24.3 ms | 18.85 ms | 482 MiB |
+| `game2.log` | 8.20 | 64.5 ms | 21.8 ms | 19.65 ms | 563 MiB |
+| `game3.log` | 7.60 | 75.95 ms | 27.0 ms | 19.95 ms | 307 MiB |
+
+`game3.log` is the only run that started the separate sender. These routes and pause durations differ, and the sender showed no discernible improvement. The packaged split profile was retired. Steady gameplay still returned about 22 MiB per frame to title memory. Removing eager readback wholesale would change when the title sees results. Large, partially written CPU snapshots now reserve the copy's address range and commit only regions declared for GPU writes. The old dense pool handles small and initially dense snapshots. When several bindless heap passes are claimed for the same submission, overlapping refreshes for the same host copy are combined at the head of that submission. Gaps and the recording list's own refreshes are preserved. [Windows virtual memory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) · [Original bindless ordering investigation](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA/pulls/3931)
+
+The ambient resolve now creates a stencil SRV from plane 1 of its selected depth texture. The previous dimension match alone let an unrelated depth texture supply the indoor/outdoor mask. Reflections also reject probe data tagged with a future frame. VIctory-xmem #442 addresses a separate dark-shade issue in the active FSR 4 INT8 path. The G14 preset disables host FSR and these logs record no host FSR dispatch. [Dawn D3D12 texture views](https://dawn.googlesource.com/dawn.git/+/6cbe0154290f124cf26ecc9627f4998f38c97f7c/src/dawn/native/d3d12/TextureD3D12.cpp) · [VIctory-xmem #442](https://github.com/lobomfz/VIctory-xmem/pull/442)
+
+ReVIctory #51 splits long command lists during translation, which is earlier than the sender tested here. On an 18-core Xeon and RX 6800, its author reported 1% lows of 17.5, 24.3, and 17.2 FPS with the change off, on, and off again. A useful port needs to preserve culling producer and consumer order across the resulting lists. ReVIctory #42 records a real case where the ordering matters. [ReVIctory #51](https://github.com/ReTerryDavis/ReVIctory/pull/51) · [ReVIctory #42](https://github.com/ReTerryDavis/ReVIctory/pull/42)
+
 ### Memory and rendering settings
 
 | Lead | What to measure |

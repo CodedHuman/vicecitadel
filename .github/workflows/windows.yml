@@ -1,0 +1,40 @@
+name: Windows runner validation
+
+on:
+  push:
+    branches: [g14-baseline]
+    paths:
+      - .github/workflows/windows.yml
+      - build.rs
+      - Cargo.*
+      - patches/**
+      - upstream/minivi
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runner:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build the launcher runner
+        run: cargo build --release --locked
+      - name: Run the readback and lighting regressions
+        shell: pwsh
+        run: |
+          $source = @(Get-ChildItem target/minivi-source -Directory)
+          if ($source.Count -ne 1 -or !(Test-Path target/release/victory.exe)) {
+            throw 'Patched source or launcher runner missing'
+          }
+          Push-Location $source[0].FullName
+          foreach ($pattern in @('sparse_readback_snapshot', 'queued_heap_passes_fold', 'scene_stencil_srv', 'miss_reuses_gathered_points', 'diffuse_probe_outlier_and_core_shaders_compile')) {
+            cargo test --locked -p victory-gpu $pattern -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Pop-Location

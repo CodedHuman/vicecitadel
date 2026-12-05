@@ -10,8 +10,148 @@ index 5788569..1392e6a 100644
      }
      // A title that relaunched itself: the old process must be gone first.
      victory_hle::modules::lifecycle::wait_for_previous();
+diff --git a/crates/victory-gpu/src/ambient.rs b/crates/victory-gpu/src/ambient.rs
+index 9a7992b..d21bf22 100644
+--- a/crates/victory-gpu/src/ambient.rs
++++ b/crates/victory-gpu/src/ambient.rs
+@@ -1747,7 +1747,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
+ /// frame) safe for `bound_light` (`without_depth`) instead of falling back to
+ /// `cells[CELLS].rgb`.
+ fn gathered_points_fresh(gathered_frame: u64, current_frame: u64) -> bool {
+-    gathered_frame != u64::MAX && current_frame.saturating_sub(gathered_frame) <= 1
++    gathered_frame != u64::MAX && current_frame.checked_sub(gathered_frame).is_some_and(|age| age <= 1)
+ }
+ 
+ /// Whether `Role::Miss` must run `place` + `gather` before `reflect_light`.
+@@ -2385,6 +2385,7 @@ mod tests {
+         assert!(gathered_points_fresh(42, 42));
+         assert!(gathered_points_fresh(41, 42));
+         assert!(!gathered_points_fresh(40, 42));
++        assert!(!gathered_points_fresh(43, 42));
+     }
+ 
+     #[test]
+@@ -2410,6 +2411,118 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn scene_stencil_srv_reads_distinct_depth_resources_on_warp() {
++        use std::mem::ManuallyDrop;
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Dxgi::Common::{
++            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
++            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_SAMPLE_DESC,
++        };
++        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
++
++        let _turn = crate::indirect::tests::warp_turn();
++        let adapter = crate::host::warp_adapter().expect("WARP adapter");
++        let code = crate::host::compile(r#"
++            Texture2D<uint2> first : register(t0);
++            Texture2D<uint2> second : register(t1);
++            RWByteAddressBuffer result : register(u0);
++            [RootSignature("DescriptorTable(SRV(t0, numDescriptors=2)), UAV(u0)")]
++            [numthreads(1, 1, 1)]
++            void sample_plane() {
++                result.Store(0, first.Load(int3(0, 0, 0)).g);
++                result.Store(4, second.Load(int3(0, 0, 0)).g);
++            }
++        "#, s!("sample_plane"), s!("cs_5_1")).unwrap();
++        // SAFETY: self-contained device, resources and GPU-to-CPU readback.
++        unsafe {
++            let mut device: Option<ID3D12Device> = None;
++            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
++            let device = device.unwrap();
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
++            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: ManuallyDrop::new(Some(root.clone())),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
++                ..Default::default()
++            }).unwrap();
++            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso).unwrap();
++            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                ..Default::default()
++            }).unwrap();
++            let make_heap = |kind, flags| device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: kind, Flags: flags, NumDescriptors: 2, ..Default::default()
++            }).unwrap();
++            let srvs = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
++            let dsvs = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
++            let handle = |heap: &ID3D12DescriptorHeap, slot| D3D12_CPU_DESCRIPTOR_HANDLE {
++                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr
++                    + slot * device.GetDescriptorHandleIncrementSize(heap.GetDesc().Type) as usize,
++            };
++            let make = |heap_type, desc: &D3D12_RESOURCE_DESC, state| {
++                let mut resource: Option<ID3D12Resource> = None;
++                device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE, desc, state, None, &mut resource).unwrap();
++                resource.unwrap()
++            };
++            let textures = [
++                (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, 8),
++                (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0x35),
++            ].map(|(format, dsv_format, value)| {
++                let desc = D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 8, Height: 8,
++                    DepthOrArraySize: 1, MipLevels: 1, Format: format,
++                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
++                    ..Default::default()
++                };
++                (make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE), dsv_format, value)
++            });
++            for (i, (texture, dsv_format, value)) in textures.iter().enumerate() {
++                let dsv = handle(&dsvs, i);
++                device.CreateDepthStencilView(texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
++                    Format: *dsv_format, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default()
++                }), dsv);
++                let stencil = crate::draw::scene_stencil_srv(&texture.GetDesc()).unwrap();
++                device.CreateShaderResourceView(texture, Some(&stencil), handle(&srvs, i));
++                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5, *value, None);
++                list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_DEPTH_WRITE,
++                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
++            }
++            let buffer = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 8, Height: 1,
++                DepthOrArraySize: 1, MipLevels: 1, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
++            };
++            let readback = make(D3D12_HEAP_TYPE_READBACK, &buffer, D3D12_RESOURCE_STATE_COPY_DEST);
++            let output = make(D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC {
++                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer
++            }, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            list.SetDescriptorHeaps(&[Some(srvs.clone())]);
++            list.SetComputeRootSignature(&root);
++            list.SetComputeRootDescriptorTable(0, srvs.GetGPUDescriptorHandleForHeapStart());
++            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
++            list.Dispatch(1, 1, 1);
++            list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            list.CopyBufferRegion(&readback, 0, &output, 0, 8);
++            list.Close().unwrap();
++            queue.ExecuteCommandLists(&[Some(list.into())]);
++            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let event = CreateEventW(None, false, false, None).unwrap();
++            queue.Signal(&fence, 1).unwrap();
++            fence.SetEventOnCompletion(1, event).unwrap();
++            let waited = WaitForSingleObject(event, 30_000);
++            windows::Win32::Foundation::CloseHandle(event).unwrap();
++            assert_eq!(waited, windows::Win32::Foundation::WAIT_OBJECT_0);
++            let mut ptr = std::ptr::null_mut();
++            readback.Map(0, None, Some(&mut ptr)).unwrap();
++            let result = ptr.cast::<[u32; 2]>().read();
++            readback.Unmap(0, None);
++            assert_eq!(result, [8, 0x35]);
++        }
++    }
++
+     /// Executes `reflect_light` and `bound_light` on the WARP software D3D12
+     /// device to verify `#define CLEAN`'s `1.5` luminance cap and chromatic
+     /// probe-garbage scrubbing (`magenta`, `blue-violet`, `acid-green`,
 diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
-index 0577932..b030e1c 100644
+index 0577932..b8ef7f0 100644
 --- a/crates/victory-gpu/src/descriptor/host.rs
 +++ b/crates/victory-gpu/src/descriptor/host.rs
 @@ -2133,7 +2133,9 @@ fn host_texture_left_out() {
@@ -51,8 +191,33 @@ index 0577932..b030e1c 100644
      }
  
      /// The texture view of title slot `index` (as handed out with `write`)
+@@ -5654,6 +5661,24 @@ impl HostHeap {
+         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+     }
+ 
++    /// Writes a texture SRV into a dynamic slot owned by the recording list.
++    pub(crate) fn texture_srv_at(
++        &self,
++        index: u32,
++        texture: &ID3D12Resource,
++        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
++    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
++        let host = host()?;
++        // SAFETY: the list owns the slot and the caller supplies a view of this texture.
++        unsafe { host.device.CreateShaderResourceView(texture, Some(desc), self.at(index)) };
++        self.put(index);
++        self.clear_twin(index);
++        self.write_stride(index, 0);
++        self.write_address(index, 0);
++        self.keep_ref(index, Some(texture));
++        Some(self.gpu_handle(index))
++    }
++
+     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
+     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
+     /// size, whose reads past it return zeros instead of reaching whatever
 diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
-index 52116e5..7c49064 100644
+index 52116e5..6dbabb9 100644
 --- a/crates/victory-gpu/src/draw.rs
 +++ b/crates/victory-gpu/src/draw.rs
 @@ -509,6 +509,10 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
@@ -96,6 +261,385 @@ index 52116e5..7c49064 100644
      for &(shadow, from, to) in spans.values() {
          if every > 1 && shadow.unwatched() {
              let id = shadow.id();
+@@ -4462,7 +4466,7 @@ impl State {
+ 
+     /// The stand-in for the indirect light after a dispatch of `p`
+     /// (`crate::ambient`). Whether it recorded anything.
+-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
++    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+         let Some(t) = p.stages.first().map(|s| s.translated()) else {
+             return false;
+@@ -4496,7 +4500,6 @@ impl State {
+         let Some(heap) = title_heap.host() else {
+             return false;
+         };
+-        let found_views: std::cell::RefCell<Vec<(u64, usize)>> = std::cell::RefCell::default();
+         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+             t.used.iter().find(|u| {
+                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+@@ -4521,10 +4524,7 @@ impl State {
+             // SAFETY: a live resource.
+             let desc = unsafe { host.GetDesc() };
+             let handle = heap.gpu_handle((start + offset * 4) / 32);
+-            if kind == ResourceType::Srv {
+-                found_views.borrow_mut().push((handle.ptr, resource));
+-            }
+-            Some((desc, handle))
++            Some((desc, handle, resource))
+         };
+         let at = match role {
+             Role::Resolve => LIGHT,
+@@ -4565,12 +4565,13 @@ impl State {
+         let depth_like = |d: &D3D12_RESOURCE_DESC| {
+             use windows::Win32::Graphics::Dxgi::Common::{
+                 DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+-                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
++                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+             };
+             d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                 && matches!(
+                     d.Format,
+                     DXGI_FORMAT_R32_TYPELESS
++                        | DXGI_FORMAT_R32_FLOAT
+                         | DXGI_FORMAT_D32_FLOAT
+                         | DXGI_FORMAT_R32G8X24_TYPELESS
+                         | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+@@ -4584,7 +4585,7 @@ impl State {
+                 .filter(|u| u.kind == kind && u.root == RootType::Table)
+                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+-                .find(|(desc, _)| fits(desc))
++                .find(|(desc, _, _)| fits(desc))
+         };
+         let image = match role {
+             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+@@ -4606,18 +4607,19 @@ impl State {
+             }
+         };
+         let depth = match role {
+-            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+-                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+-            }),
++            Role::Resolve => {
++                let size = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
++                let fits = |d: &D3D12_RESOURCE_DESC| depth_like(d) && size == Some((d.Width, d.Height));
++                usual_depth(DEPTH).filter(|(d, _, _)| fits(d)).or_else(|| scan(ResourceType::Srv, &fits))
++            }
+             Role::Miss => usual_depth(MISS_DEPTH)
+-                .filter(|(d, _)| {
+-                    image.as_ref().is_some_and(|(i, _)| {
++                .filter(|(d, _, _)| {
++                    image.as_ref().is_some_and(|(i, _, _)| {
+                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
+                     })
+                 })
+                 .or_else(|| {
+-                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
++                let half = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
+                 // The picture's depth: twice the rays' image each way (run
+                 // final-4: a looser match took another depth texture, which the
+                 // size check then refused, "another image").
+@@ -4651,7 +4653,7 @@ impl State {
+                     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                     DXGI_FORMAT_R32G8X24_TYPELESS,
+                 };
+-                let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
++                let (w, h) = image.as_ref().map(|(d, _, _)| (d.Width, d.Height))?;
+                 let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+                 let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                     Some(m) => m.1,
+@@ -4674,8 +4676,7 @@ impl State {
+                     if !fits {
+                         continue;
+                     }
+-                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+-                    found_views.borrow_mut().push((found.1.ptr, resource));
++                    let found = (d, heap.gpu_handle((start + offset * 4) / 32), resource);
+                     match d.Format {
+                         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                             static WIDE: AtomicU64 = AtomicU64::new(0);
+@@ -4698,9 +4699,9 @@ impl State {
+                 && of.Format.0 == 26
+                 && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
+         };
+-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
++        let (Some((of, image, _)), Some((seen, depth, depth_resource))) = (image, depth) else {
+             once!(?role, "no stand-in for the indirect light: other tables");
+-            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
++            let bound = image.is_some_and(|(of, image, _)| without_depth(&of, image));
+             if role == Role::Miss {
+                 crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+                 // Once per program: what its tables hold, so one run names
+@@ -4716,7 +4717,7 @@ impl State {
+                         .map(|u| {
+                             let at = (u.slot, u.table_offset_dwords);
+                             match entry(u.kind, at) {
+-                                Some((d, _)) => format!(
++                                Some((d, _, _)) => format!(
+                                     "{:?}{:?} {}x{} f{} dim{}{}",
+                                     u.kind,
+                                     at,
+@@ -4770,74 +4771,25 @@ impl State {
+             }
+             return false;
+         }
+-        // Transition the depth SRV to readable before the stand-in reads it.
+-        let depth_res = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r);
+-        if let Some(resource) = depth_res {
++        // Read both planes of the same resource. Unrelated depth surfaces
++        // can have exactly the same dimensions and hold different masks.
++        let stencil = if matches!(role, Role::Resolve | Role::Miss) {
++            let resource = depth_resource as This;
+             let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                 DEPTH_READ | SHADER_RESOURCE
+             } else {
+                 SHADER_RESOURCE
+             };
+-            crate::list::ensure_state(list, resource as This, state);
+-        }
+-        // Locate a matching scene stencil plane (`Texture2D<uint2>`) for
+-        // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`).
+-        // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+-        let stencil = if role == Role::Resolve {
+-            let resolve_stencil_at = |(slot, offset): (u8, u32)| {
+-                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+-                    return false;
+-                };
+-                is_resolve_stencil_view(crate::descriptor::view(table + u64::from(offset) * 4).as_ref())
+-            };
+-            let from_used = t
+-                .used
+-                .iter()
+-                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+-                .filter(|u| resolve_stencil_at((u.slot, u.table_offset_dwords)))
+-                .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+-                .find(|(d, _)| is_resolve_stencil_resource(d, seen.Width, seen.Height))
+-                .map(|(_, h)| h);
+-            let found = from_used.or_else(|| {
+-                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+-                for offset in (0..1600u32).step_by(8) {
+-                    let slot_handle = table + u64::from(offset) * 4;
+-                    let Some(index) = title_heap.index(slot_handle).filter(|&i| i < heap.count()) else {
+-                        continue;
+-                    };
+-                    let Some(view) = crate::descriptor::view(slot_handle) else { continue };
+-                    if !is_resolve_stencil_view(Some(&view)) {
+-                        continue;
+-                    }
+-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+-                    let View::Shader(resource, _) = view else { continue };
+-                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+-                    // SAFETY: a live resource.
+-                    let d = unsafe { host.GetDesc() };
+-                    if !is_resolve_stencil_resource(&d, seen.Width, seen.Height) {
+-                        continue;
+-                    }
+-                    // Explicitly mirror the slot into the host heap and verify it is
+-                    // non-null before returning its GPU descriptor handle.
+-                    if heap.mirror_for_table_with(index, slot_handle, |_| ()).is_none() {
+-                        continue;
+-                    }
+-                    let handle = heap.gpu_handle(index);
+-                    if handle.ptr == 0 {
+-                        continue;
+-                    }
+-                    found_views.borrow_mut().push((handle.ptr, resource));
+-                    return Some(handle);
+-                }
++            let readable = crate::list::ensure_state(list, resource, state);
++            if readable && role == Role::Resolve {
++                scene_stencil_srv(&seen).and_then(|desc| {
++                    let texture = crate::resource::host_resource(resource)?;
++                    let index = self.alloc_dynamic(std::ptr::from_ref(title_heap) as usize, heap, 1)?;
++                    heap.texture_srv_at(index, texture, &desc)
++                })
++            } else {
+                 None
+-            });
+-            if let Some(st_handle) = found
+-                && let Some(st_res) = found_views.borrow().iter().find(|(h, _)| *h == st_handle.ptr).map(|&(_, r)| r)
+-                && Some(st_res) != depth_res
+-            {
+-                crate::list::ensure_state(list, st_res as This, DEPTH_READ | SHADER_RESOURCE);
+             }
+-            found
+         } else {
+             None
+         };
+@@ -7102,38 +7054,34 @@ fn should_snapshot_uav_table(has_uav: bool, indexed_empty: bool, max_dword: u32,
+     enabled && has_uav && indexed_empty && max_dword / 8 < UAV_SNAPSHOT_MOST
+ }
+ 
+-/// Strict inclusion predicate for `Role::Resolve` scene stencil SRVs
+-/// (`Texture2D<uint2>`): requires a 2D texture SRV (`ViewDimension == TEXTURE2D`)
+-/// whose PC format is a stencil-plane format (`X32_TYPELESS_G8X24_UINT` = 22 or
+-/// `X24_TYPELESS_G8_UINT` = 47).
+-fn is_resolve_stencil_view(view: Option<&View>) -> bool {
+-    let resolved = view.map(|v| crate::descriptor::host::placed_texture(v).unwrap_or_else(|| v.clone()));
+-    match resolved {
+-        Some(View::Shader(_, Some(d))) => {
+-            d[1] == 4 && matches!(crate::resource::pc_format(d[0]), 22 | 47)
+-        }
+-        _ => false,
+-    }
+-}
+-
+-/// Strict host-resource predicate for `Role::Resolve` scene stencil targets:
+-/// non-MSAA 2D depth-stencil texture matching the depth buffer's dimensions.
+-fn is_resolve_stencil_resource(d: &D3D12_RESOURCE_DESC, width: u64, height: u32) -> bool {
++/// Creates the stencil plane view that accompanies a full-size scene depth SRV.
++pub(crate) fn scene_stencil_srv(d: &D3D12_RESOURCE_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+     use windows::Win32::Graphics::Dxgi::Common::{
+-        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+         DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
++        DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+     };
+-    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+-        && d.SampleDesc.Count == 1
+-        && d.Width == width
+-        && d.Height == height
+-        && matches!(
+-            d.Format,
+-            DXGI_FORMAT_R32G8X24_TYPELESS
+-                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+-                | DXGI_FORMAT_R24G8_TYPELESS
+-                | DXGI_FORMAT_D24_UNORM_S8_UINT
+-        )
++    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        || d.SampleDesc.Count != 1
++        || d.DepthOrArraySize != 1
++        || d.MipLevels != 1
++        || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++        || d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
++    {
++        return None;
++    }
++    let format = match d.Format {
++        DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
++        DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
++        _ => return None,
++    };
++    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: format,
++        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
++        },
++    })
+ }
+ 
+ #[cfg(test)]
+@@ -7184,74 +7132,44 @@ mod sample_mask_tests {
+     }
+ 
+     #[test]
+-    fn resolve_stencil_view_and_resource_predicates_are_strict() {
++    fn scene_stencil_srv_selects_plane_one_and_rejects_incompatible_textures() {
+         use windows::Win32::Graphics::Dxgi::Common::{
+-            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+-            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+-            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
++            DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R24G8_TYPELESS,
++            DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
++            DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, DXGI_SAMPLE_DESC,
+         };
+-
+-        // Valid TEXTURE2D stencil SRVs: X32_TYPELESS_G8X24_UINT (22), X24_TYPELESS_G8_UINT (47),
+-        // and console format 120 (maps to 47 via pc_format).
+-        for fmt in [22u32, 47, 120] {
+-            let mut d = [0u32; 10];
+-            d[0] = fmt;
+-            d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+-            assert!(is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+-        }
+-
+-        // Plane 1 on a non-stencil 2D view (e.g. planar colour/chroma) must be rejected.
+-        let mut plane1_non_stencil = [0u32; 10];
+-        plane1_non_stencil[0] = 28; // R8G8B8A8_UNORM
+-        plane1_non_stencil[1] = 4; // TEXTURE2D
+-        plane1_non_stencil[6] = 1; // PlaneSlice = 1
+-        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(plane1_non_stencil)))));
+-
+-        // Non-TEXTURE2D dimensions (e.g. TEXTURE2DARRAY = 5, TEXTURE2DMS = 6) must be rejected.
+-        for dim in [1u32, 2, 3, 5, 6, 8] {
+-            let mut d = [0u32; 10];
+-            d[0] = 22;
+-            d[1] = dim;
+-            assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+-        }
+-
+-        // Missing desc, UAV, or None must be rejected.
+-        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, None))));
+-        assert!(!is_resolve_stencil_view(Some(&View::Unordered(0x1000, 0, None))));
+-        assert!(!is_resolve_stencil_view(None));
+-
+-        // Resource predicate: accept matching non-MSAA 2D depth-stencil formats only.
+-        let make_desc = |dim, width, height, samples, format| D3D12_RESOURCE_DESC {
+-            Dimension: dim,
+-            Width: width,
+-            Height: height,
+-            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+-            Format: format,
++        let mut depth = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 1920,
++            Height: 1080,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+             ..Default::default()
+         };
+-        for fmt in [
+-            DXGI_FORMAT_R32G8X24_TYPELESS,
+-            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+-            DXGI_FORMAT_R24G8_TYPELESS,
+-            DXGI_FORMAT_D24_UNORM_S8_UINT,
++        for (resource, view) in [
++            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
++            (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+         ] {
+-            let ok = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, fmt);
+-            assert!(is_resolve_stencil_resource(&ok, 1920, 1080));
+-        }
+-
+-        // Reject MSAA, mismatched size, non-2D, and depth-only / colour formats.
+-        let msaa = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 4, DXGI_FORMAT_R32G8X24_TYPELESS);
+-        assert!(!is_resolve_stencil_resource(&msaa, 1920, 1080));
+-
+-        let wrong_size = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 960, 540, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+-        assert!(!is_resolve_stencil_resource(&wrong_size, 1920, 1080));
+-
+-        let tex3d = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1920, 1080, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+-        assert!(!is_resolve_stencil_resource(&tex3d, 1920, 1080));
+-
+-        for bad_fmt in [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM] {
+-            let bad = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, bad_fmt);
+-            assert!(!is_resolve_stencil_resource(&bad, 1920, 1080));
++            depth.Format = resource;
++            let stencil = scene_stencil_srv(&depth).unwrap();
++            assert_eq!(stencil.Format, view);
++            assert_eq!(stencil.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
++            // SAFETY: the descriptor is for Texture2D.
++            let plane = unsafe { stencil.Anonymous.Texture2D };
++            assert_eq!((plane.MostDetailedMip, plane.MipLevels, plane.PlaneSlice), (0, 1, 1));
++        }
++        for wrong in [
++            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..depth },
++            D3D12_RESOURCE_DESC { MipLevels: 2, ..depth },
++            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..depth },
++            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..depth },
++            D3D12_RESOURCE_DESC { Flags: depth.Flags | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..depth },
++            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ..depth },
++            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ..depth },
++        ] {
++            assert!(scene_stencil_srv(&wrong).is_none());
+         }
+     }
+ }
 diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
 index 86b4e91..efbbd5b 100644
 --- a/crates/victory-gpu/src/host.rs
@@ -173,6 +717,119 @@ index 86b4e91..efbbd5b 100644
          crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
          let mut deferred = self.deferred();
          for (upload, _, _) in &claimed {
+diff --git a/crates/victory-gpu/src/host/heap_order.rs b/crates/victory-gpu/src/host/heap_order.rs
+index 87c8ec1..ea4a72e 100644
+--- a/crates/victory-gpu/src/host/heap_order.rs
++++ b/crates/victory-gpu/src/host/heap_order.rs
+@@ -51,17 +51,58 @@ pub(crate) fn push(open: Open<'static, Pass>, refreshes: &[aside::Refresh]) {
+     drop(open);
+ }
+ 
+-fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
++fn steps(passes: Vec<Pass>) -> (Vec<Step>, u64) {
++    if passes.len() == 1 {
++        return to_steps(passes.into_iter().flat_map(|pass| pass.refreshes));
++    }
++    // All claimed passes go into the same prelude, before any title writes.
++    // Collapse repeat and overlapping reads for each host shadow here so
++    // they never enter the planner as separate refreshes or front entries.
++    let mut copies: ByCopy<usize> = ByCopy::default();
++    let mut planned = Vec::<(_, AheadRanges)>::new();
++    for (shadow, from, to) in passes.into_iter().flat_map(|pass| pass.refreshes) {
++        if from >= to {
++            continue;
++        }
++        let key = std::sync::Arc::as_ptr(&shadow) as usize;
++        match copies.entry(key) {
++            std::collections::hash_map::Entry::Vacant(entry) => {
++                entry.insert(planned.len());
++                planned.push((shadow, AheadRanges::One(from as usize, to as usize)));
++            }
++            std::collections::hash_map::Entry::Occupied(entry) => {
++                planned[*entry.get()].1.add(from as usize, to as usize, 0);
++            }
++        }
++    }
++    let mut steps = Vec::with_capacity(planned.len());
++    let mut bytes = 0;
++    for (shadow, mut ranges) in planned {
++        ranges.finish(0);
++        match ranges {
++            AheadRanges::One(from, to) => {
++                bytes += (to - from) as u64;
++                steps.push(Step::Refresh(shadow, from, to - from));
++            }
++            AheadRanges::Many(ranges) => {
++                steps.extend(ranges.into_iter().map(|(from, to)| {
++                    bytes += (to - from) as u64;
++                    Step::Refresh(shadow.clone(), from, to - from)
++                }));
++            }
++        }
++    }
++    (steps, bytes)
++}
++
++fn to_steps(refreshes: impl Iterator<Item = aside::Refresh>) -> (Vec<Step>, u64) {
+     let mut bytes = 0;
+-    let steps = passes
+-        .iter()
+-        .flat_map(|p| &p.refreshes)
+-        .filter(|(_, from, to)| to > from)
+-        .map(|(shadow, from, to)| {
++    let steps = refreshes.filter_map(|(shadow, from, to)| {
++        (to > from).then(|| {
+             bytes += to - from;
+-            Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
++            Step::Refresh(shadow, from as usize, (to - from) as usize)
+         })
+-        .collect();
++    }).collect();
+     (steps, bytes)
+ }
+ 
+@@ -78,13 +119,39 @@ pub(crate) fn take_into(first: &HostList) {
+     if taken.items.is_empty() {
+         return;
+     }
+-    let (steps, bytes) = steps(&taken.items);
+-    STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
++    let passes = taken.items.len();
++    let (steps, bytes) = steps(taken.items);
++    STATS[2].fetch_add(passes as u64, Ordering::Relaxed);
+     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
+     STATS[4].fetch_add(bytes, Ordering::Relaxed);
+     first.deferred().prepend_refreshes(steps);
+ }
+ 
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::shadow::Shadow;
++    use std::sync::Arc;
++
++    #[test]
++    fn queued_heap_passes_fold_reads_without_bridging_gaps_or_mixing_shadows() {
++        let mut data = [0; 128];
++        let base = data.as_mut_ptr();
++        let first = Shadow::unbacked(0, base, 128, false);
++        let second = Shadow::unbacked(0, base, 128, false);
++        let (steps, bytes) = steps(vec![
++            Pass { refreshes: vec![(first.clone(), 0, 48), (second.clone(), 0, 96), (first.clone(), 96, 128)] },
++            Pass { refreshes: vec![(first.clone(), 32, 64), (second, 0, 96)] },
++        ]);
++        assert_eq!(bytes, 192);
++        let spans: Vec<_> = steps.iter().map(|step| {
++            let Step::Refresh(shadow, from, len) = step else { unreachable!() };
++            (Arc::ptr_eq(&first, shadow), *from, *len)
++        }).collect();
++        assert_eq!(spans, [(true, 0, 64), (true, 96, 32), (false, 0, 96)]);
++    }
++}
++
+ /// Logs periodic statistics when enabled.
+ pub(crate) fn line() {
+     if !on() {
 diff --git a/crates/victory-gpu/src/host/parts.rs b/crates/victory-gpu/src/host/parts.rs
 index cc7ce47..c76a07f 100644
 --- a/crates/victory-gpu/src/host/parts.rs
@@ -372,9 +1029,22 @@ index edcefef..1175912 100644
      fn missed_wait_skips_repeat_frames_for_non_screen_only() {
          let mut world = Pending::new(Vec::new(), None);
 diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
-index 45eea90..10dfede 100644
+index 45eea90..ca1838a 100644
 --- a/crates/victory-gpu/src/shadow.rs
 +++ b/crates/victory-gpu/src/shadow.rs
+@@ -150,9 +150,9 @@ pub(crate) struct Shadow {
+     flights: Mutex<Flights>,
+     /// The copy's bytes before the submission ran, for the ranges its
+     /// shaders write (`pending`), each at its offset in the copy: what the
+-    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
+-    /// are set (and read).
+-    before: Mutex<Option<Vec<u8>>>,
++    /// GPU wrote differs. The address range spans the copy, while large
++    /// sparse snapshots commit only regions that are written.
++    before: Mutex<Option<Snapshot>>,
+     /// Held shared on affected stripes while pieces of the copy are landed
+     /// (`crate::land`), and exclusively on stale stripes while title bytes go
+     /// in under shader writes ([`Shadow::merge_under_writes`]), which takes
 @@ -1823,29 +1823,37 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
  /// `[from, to)` without the ranges of `skip`, in order.
  fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -433,7 +1103,155 @@ index 45eea90..10dfede 100644
      /// A model of a copy in the PC's memory under the relay: the card
      /// writes `copy` directly; `snap` is the snapshot; `title` is title
      /// memory. Flight A and flight B declare overlapping ranges and both
-@@ -4984,40 +5000,26 @@ impl Shadow {
+@@ -2063,6 +2079,117 @@ mod relay_tests {
+ /// Snapshot memory kept for reuse (already touched, so no page faults).
+ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+ 
++static SPARSE_RESERVED: AtomicUsize = AtomicUsize::new(0);
++static SPARSE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
++
++enum Snapshot {
++    Dense(Vec<u8>),
++    Sparse(SparseSnapshot),
++}
++
++impl Snapshot {
++    fn new(size: usize, first_write: usize, keep: bool) -> Self {
++        if !keep && size >= 16 << 20 && first_write <= size / 2
++            && let Some(sparse) = SparseSnapshot::reserve(size)
++        {
++            return Self::Sparse(sparse);
++        }
++        Self::Dense(pooled(size))
++    }
++
++    fn as_ptr(&self) -> *const u8 {
++        match self {
++            Self::Dense(bytes) => bytes.as_ptr(),
++            Self::Sparse(bytes) => bytes.base.as_ptr(),
++        }
++    }
++
++    fn as_mut_ptr(&mut self) -> *mut u8 {
++        match self {
++            Self::Dense(bytes) => bytes.as_mut_ptr(),
++            Self::Sparse(bytes) => bytes.base.as_ptr(),
++        }
++    }
++
++    fn prepare_write(&mut self, from: usize, to: usize) {
++        if let Self::Sparse(bytes) = self
++            && !bytes.commit(from, to)
++        {
++            // Release idle dense allocations immediately, then retry. A
++            // missing reference would compare title-visible writes incorrectly.
++            let idle = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
++            drop(idle);
++            if !bytes.commit(from, to) {
++                crate::host::fail(format_args!("could not commit CPU snapshot bytes {from:#x}..{to:#x}"));
++            }
++        }
++    }
++}
++
++/// Maintains the same offsets for CPU comparison, copy-back workers and
++/// deferred snapshot jobs without charging commit for the rest of a heap.
++/// Access to the commitment map is serialized by `Shadow::before`. Pages
++/// stay committed until the final writer retires, even across overlapping
++/// submissions that still use raw pointers into the reservation.
++struct SparseSnapshot {
++    base: std::ptr::NonNull<u8>,
++    pages: Vec<bool>,
++    committed: usize,
++}
++
++impl SparseSnapshot {
++    fn reserve(size: usize) -> Option<Self> {
++        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++        let pages = size.div_ceil(PAGE);
++        // SAFETY: the kernel chooses the address and only reserves it.
++        let base = std::ptr::NonNull::new(unsafe {
++            VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE, PAGE_READWRITE).cast::<u8>()
++        })?;
++        SPARSE_RESERVED.fetch_add(pages * PAGE, Ordering::Relaxed);
++        Some(Self { base, pages: vec![false; pages], committed: 0 })
++    }
++
++    fn commit(&mut self, from: usize, to: usize) -> bool {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
++        if from >= to {
++            return true;
++        }
++        let mut page = from / PAGE;
++        let end = to.div_ceil(PAGE);
++        while page < end {
++            if self.pages[page] {
++                page += 1;
++                continue;
++            }
++            let first = page;
++            page += 1;
++            while page < end && !self.pages[page] {
++                page += 1;
++            }
++            let bytes = (page - first) * PAGE;
++            // SAFETY: this is one consecutive run inside the reservation.
++            let start = unsafe { self.base.as_ptr().add(first * PAGE) };
++            if unsafe { VirtualAlloc(start.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
++                return false;
++            }
++            self.pages[first..page].fill(true);
++            self.committed += bytes;
++            SPARSE_COMMITTED.fetch_add(bytes, Ordering::Relaxed);
++        }
++        true
++    }
++}
++
++impl Drop for SparseSnapshot {
++    fn drop(&mut self) {
++        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
++        // SAFETY: this is the original base of the owned reservation.
++        unsafe { VirtualFree(self.base.as_ptr().cast(), 0, MEM_RELEASE) };
++        SPARSE_COMMITTED.fetch_sub(self.committed, Ordering::Relaxed);
++        SPARSE_RESERVED.fetch_sub(self.pages.len() * PAGE, Ordering::Relaxed);
++    }
++}
++
+ /// An empty buffer with room for `n` bytes, from the pool if it has one
+ /// of about that size: a small copy's snapshot took the 174 MB buffer kept
+ /// for the big heap's, which then got another, until eight of them were
+@@ -2076,10 +2203,9 @@ fn pooled(n: usize) -> Vec<u8> {
+         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+         .min_by_key(|(_, v)| v.capacity())
+         .map(|(i, _)| i);
+-    let mut v = match fit {
+-        Some(i) => pool.swap_remove(i),
+-        None => Vec::with_capacity(n),
+-    };
++    let v = fit.map(|i| pool.swap_remove(i));
++    drop(pool);
++    let mut v = v.unwrap_or_else(|| Vec::with_capacity(n));
+     v.clear();
+     v
+ }
+@@ -3199,6 +3325,15 @@ pub(crate) fn back_line(frames: f64) {
+         mb(c[1]),
+         mb(c[4]),
+     );
++    let reserved = SPARSE_RESERVED.load(Ordering::Relaxed);
++    if reserved > 0 {
++        tracing::info!(
++            target: "victory_gpu::host",
++            reserved_mib = mb(reserved as f64),
++            committed_mib = mb(SPARSE_COMMITTED.load(Ordering::Relaxed) as f64),
++            "live sparse CPU readback snapshots"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -4984,46 +5119,36 @@ impl Shadow {
              self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
          }
          // Dispatches declare the same ranges thousands of times.
@@ -483,6 +1301,127 @@ index 45eea90..10dfede 100644
          let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
          BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
          let total = self.len as usize;
+         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+-        let snapshot = before.get_or_insert_with(|| pooled(total));
+-        if keeps() {
++        let keep = keeps();
++        let snapshot = before.get_or_insert_with(|| Snapshot::new(total, taken, keep));
++        for &(from, to) in &parts {
++            snapshot.prepare_write(from, to);
++        }
++        if keep {
+             // Piece by piece, and only the pieces not known current. A
+             // piece the part holds whole is current from now on; of a
+             // piece it holds partly only the part's bytes are taken, as
+@@ -5068,7 +5193,7 @@ impl Shadow {
+         for (from, to) in parts {
+             if from < to {
+                 // SAFETY: the copy's mapping and the snapshot's allocation
+-                // (`pooled`) both hold `total` bytes, and `to <= total`.
++                // both span `total` bytes, and this range is committed.
+                 unsafe {
+                     copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                 }
+@@ -5333,7 +5458,8 @@ impl Shadow {
+             // the snapshot's.)
+             kept.0.clear();
+         }
+-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
++        let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
++        if let Some(Snapshot::Dense(bytes)) = snapshot {
+             give_back(bytes);
+         }
+     }
+@@ -6732,7 +6858,8 @@ impl Shadow {
+             // refresh writes; the lock keeps the landing out.
+             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+-            // SAFETY: the snapshot's allocation holds the copy's length.
++            snapshot.prepare_write(from, to);
++            // SAFETY: the snapshot holds the full address range, and this part is committed.
+             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+         }
+         self.changed(from, to);
+@@ -7181,7 +7308,7 @@ impl Shadow {
+         crate::land::spent(crate::land::stat::LOCK, waiting);
+         // The snapshot's memory stays where it is until the range is done
+         // with (`copy_back_done`), which comes after this.
+-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
++        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Snapshot::as_mut_ptr) else {
+             return 0;
+         };
+         // SAFETY: inside the copy's mapping (checked above), which only the
+@@ -8420,7 +8547,69 @@ pub(crate) fn exact_line(frames: f64) {
+ 
+ #[cfg(test)]
+ mod snapshot_copy_tests {
+-    use super::copy_snapshot;
++    use super::{PAGE, Snapshot, copy_snapshot};
++
++    #[test]
++    fn sparse_readback_snapshot_commits_only_written_regions() {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
++
++        let size = 174 << 20;
++        let mut snapshot = Snapshot::new(size, 2 * PAGE + 2, false);
++        assert!(matches!(snapshot, Snapshot::Sparse(_)));
++        snapshot.prepare_write(PAGE - 1, PAGE + 1);
++        snapshot.prepare_write(size - 2 * PAGE, size);
++        let base = snapshot.as_mut_ptr();
++        // SAFETY: each byte lies in a committed region of the live snapshot.
++        unsafe {
++            base.add(PAGE - 1).write(0x18);
++            base.add(PAGE).write(0xa5);
++            base.add(size - 1).write(0xfe);
++        }
++        snapshot.prepare_write(PAGE, 3 * PAGE);
++        assert_eq!(snapshot.as_mut_ptr(), base);
++        // SAFETY: these two bytes were written before the overlapping commit.
++        assert_eq!(unsafe { base.add(PAGE).read() }, 0xa5);
++        assert_eq!(unsafe { base.add(size - 1).read() }, 0xfe);
++
++        let state = |offset: usize| {
++            let mut info = MEMORY_BASIC_INFORMATION::default();
++            // SAFETY: VirtualQuery accepts an address in the reserved range and writes `info`.
++            let bytes = unsafe { VirtualQuery(base.add(offset).cast(), &mut info, std::mem::size_of_val(&info)) };
++            assert_ne!(bytes, 0);
++            info.State
++        };
++        assert_eq!(state(PAGE - 1), MEM_COMMIT);
++        assert_eq!(state(2 * PAGE), MEM_COMMIT);
++        assert_eq!(state(size / 2), MEM_RESERVE);
++        assert_eq!(state(size - 1), MEM_COMMIT);
++        let Snapshot::Sparse(sparse) = snapshot else { unreachable!() };
++        assert_eq!(sparse.committed, 5 * PAGE);
++        drop(sparse);
++    }
++
++    #[test]
++    fn sparse_readback_snapshot_survives_partially_retired_write_ranges() {
++        use super::Shadow;
++
++        let size = 20 << 20;
++        let mut data = vec![0u8; size];
++        let start = data.as_mut_ptr() as usize;
++        let shadow = Shadow::unbacked(start as u64, data.as_mut_ptr(), size as u64, false);
++        data[17] = 4;
++        data[size - 3] = 9;
++        shadow.writing(start + 16, 8);
++        shadow.writing(start + size - 4, 4);
++        super::take_snapshots();
++        shadow.copy_back_done(&[(start + 16, start + 24)]);
++        let before = shadow.before.lock().unwrap();
++        assert!(matches!(*before, Some(Snapshot::Sparse(_))));
++        let snapshot = before.as_ref().unwrap();
++        // SAFETY: the second write range is still pending and was snapshotted.
++        assert_eq!(unsafe { snapshot.as_ptr().add(size - 3).read() }, 9);
++        drop(before);
++        shadow.copy_back_done(&[(start + size - 4, start + size)]);
++        assert!(shadow.before.lock().unwrap().is_none());
++    }
+ 
+     #[test]
+     fn copy_snapshot_handles_small_large_unaligned_and_tail_ranges() {
 diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
 index 6a8f748..a7d254c 100644
 --- a/crates/victory-gpu/src/texture.rs
