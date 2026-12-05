@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Build the launcher runner
         run: cargo build --release --locked
-      - name: Run the readback and lighting regressions
+      - name: Run the texture queue, readback, and lighting regressions
         shell: pwsh
         run: |
           $source = @(Get-ChildItem target/minivi-source -Directory)
@@ -33,7 +33,7 @@ jobs:
             throw 'Patched source or launcher runner missing'
           }
           Push-Location $source[0].FullName
-          foreach ($pattern in @('sparse_readback_snapshot', 'snapshot_copy_batches', 'copies_cut_into_jobs', 'queued_heap_passes_fold', 'scene_stencil_srv', 'miss_reuses_gathered_points', 'diffuse_probe_outlier_and_core_shaders_compile')) {
+          foreach ($pattern in @('texture_queue', 'slots_waiting_for_a_look_again', 'slots_held_for_lack_of_room', 'residency_changes_discard', 'sparse_readback_snapshot', 'snapshot_copy_batches', 'copies_cut_into_jobs', 'queued_heap_passes_fold', 'scene_stencil_srv', 'miss_reuses_gathered_points', 'diffuse_probe_outlier_and_core_shaders_compile')) {
             cargo test --locked -p victory-gpu $pattern -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

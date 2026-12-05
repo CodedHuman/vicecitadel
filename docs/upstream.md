@@ -82,6 +82,14 @@ The ambient resolve now creates a stencil SRV from plane 1 of its selected depth
 
 ReVIctory #51 splits long command lists during translation, which is earlier than the sender tested here. On an 18-core Xeon and RX 6800, its author reported 1% lows of 17.5, 24.3, and 17.2 FPS with the change off, on, and off again. A useful port needs to preserve culling producer and consumer order across the resulting lists. ReVIctory #42 records a real case where the ordering matters. [ReVIctory #51](https://github.com/ReTerryDavis/ReVIctory/pull/51) · [ReVIctory #42](https://github.com/ReTerryDavis/ReVIctory/pull/42)
 
+### Fourth hardware run
+
+`game(6).log` identified the `c540b15-vc-593e739` runner, recorded the scene stencil path in use, and reached 8.10 FPS across 31 warmed frame-rate samples. Median CPU preparation was 67.0 ms, with 25.6 ms of buffer copies and 20.0 ms of copy-back. The graphics queue was estimated idle for 34.8 ms per frame while the submitting thread worked. No live sparse snapshots appeared in the periodic samples. The user reported better visuals and similar frame rate.
+
+The median streaming report had 32,382 eligible texture slots out of 56,662 queued. Collecting those slots held the queue mutex for 621 ms per five-second report. Other threads spent 9.13 seconds waiting across all lock sites in the median report. The aggregate includes concurrent waits and cannot be treated as elapsed frame time.
+
+The scheduler now groups compact slot records by due frame, so its eligibility scan reads contiguous records while holding the mutex. Once the lock is released, capped passes select only the newest and oldest writes they can serve. Retry priority, full bake ordering, and generation checks are preserved. In an isolated benchmark using the queue implementation and the recorded backlog size, the median of three trials went from 0.609 to 0.190 ms for collection and from 0.740 to 0.165 ms for 4,096-slot ordering. The 2,500-update batch went from 0.962 to 0.544 ms. The old and new implementations produced identical slot order, generations, fingerprints, and census counts across the benchmark. It measures queue work without GPU uploads or lock contention.
+
 ### Memory and rendering settings
 
 | Lead | What to measure |
