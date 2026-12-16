@@ -36,7 +36,7 @@ try {
     $triple = 'x86_64-pc-windows-msvc'
     Invoke-Checked cargo @('build','--release','--locked','-p','larp','--target',$triple)
     if ($Test) {
-        foreach ($pattern in 'vicecitadel_', 'short_lived_copies_need_few_heaps', 'tight_cards_keep_a_wider_target_margin_and_smaller_reserve') {
+        foreach ($pattern in 'vicecitadel_', 'short_lived_copies_need_few_heaps', 'tight_cards_keep_a_wider_target_margin_and_smaller_reserve', 'an_eight_gb_card_keeps_room', 'capped_card_overrun', 'staggered_lifetimes_stay_within_the_bound') {
             Invoke-Checked cargo @('test','--release','--locked','-p','larp-gpu','--target',$triple,'--lib',$pattern)
         }
     }
@@ -48,6 +48,7 @@ try {
     Copy-Item $exe $outDir -Force
     foreach ($item in $shaders) { Copy-Item -LiteralPath $item.FullName -Destination $stage -Force }
     Copy-Item $patch $outDir
+    Copy-Item (Join-Path $PSScriptRoot 'inspect_log.py') $outDir
     Copy-Item (Join-Path $PSScriptRoot 'build.ps1') $outDir
     Get-ChildItem -File -Filter 'LICENSE*' | Copy-Item -Destination $outDir
     "ViceCitadel $env:VODKA_BUILD_ID based on https://github.com/skuza-oss/vodka/commit/$pin" | Set-Content "$outDir/BUILD.txt"

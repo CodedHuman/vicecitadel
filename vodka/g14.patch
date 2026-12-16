@@ -37,7 +37,7 @@ index d520778..23085f2 100644
  static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
  
 diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
-index 5946e35..d2d6303 100644
+index 5946e35..62247e6 100644
 --- a/crates/larp-gpu/src/cardmem.rs
 +++ b/crates/larp-gpu/src/cardmem.rs
 @@ -119,11 +119,21 @@ pub(crate) struct Figures {
@@ -138,7 +138,7 @@ index 5946e35..d2d6303 100644
  }
  
  /// One frame's figures for [`Pressure::step`].
-@@ -340,6 +377,39 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
+@@ -340,6 +377,30 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
  /// The most the card past its target but within budget asks for (far and middle
  /// bands thinned, the nearest whole).
  const CARD_OVER_MOST: u32 = 2;
@@ -152,7 +152,7 @@ index 5946e35..d2d6303 100644
 +/// budget most of the time, so the uncapped floor thins the nearest band
 +/// for the whole session (#2766). Actual pool refusals can still reach level four.
 +fn over_budget_floor(budget: u64) -> u32 {
-+    let floor = over_budget_floor_for(None, budget < SHARE_UNDER);
++    let floor = if budget < SHARE_UNDER { CARD_OVER_MOST } else { MOST_PRESSURE };
 +    if floor != MOST_PRESSURE {
 +        static SAID: std::sync::Once = std::sync::Once::new();
 +        SAID.call_once(|| {
@@ -166,19 +166,10 @@ index 5946e35..d2d6303 100644
 +    floor
 +}
 +
-+/// [`over_budget_floor`] for the switch's value on a tight-budget card.
-+fn over_budget_floor_for(value: Option<&str>, tight: bool) -> u32 {
-+    match value.map(str::trim) {
-+        Some("1" | "on" | "true" | "yes") => MOST_PRESSURE,
-+        Some("0" | "off" | "false" | "no") => CARD_OVER_MOST,
-+        _ if tight => CARD_OVER_MOST,
-+        _ => MOST_PRESSURE,
-+    }
-+}
  const RAISE_FRAMES: u32 = 8;
  const LOWER_FRAMES: u32 = 450;
  const BOUNCE_FRAMES: u32 = 300;
-@@ -353,7 +423,7 @@ impl Default for Pressure {
+@@ -353,7 +414,7 @@ impl Default for Pressure {
  
  impl Pressure {
      /// At level 0, with no lowering behind it.
@@ -187,7 +178,7 @@ index 5946e35..d2d6303 100644
  
      /// Steps by one frame's figures; the new level if it changed.
      pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
-@@ -370,12 +440,16 @@ impl Pressure {
+@@ -370,12 +431,16 @@ impl Pressure {
                      self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                  }
                  self.level += 1;
@@ -205,7 +196,7 @@ index 5946e35..d2d6303 100644
              self.calm = 0;
              return None;
          }
-@@ -383,6 +457,7 @@ impl Pressure {
+@@ -383,6 +448,7 @@ impl Pressure {
          if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
              self.calm = 0;
              self.level -= 1;
@@ -213,7 +204,7 @@ index 5946e35..d2d6303 100644
              self.since_lower = 0;
              if self.level == 0 {
                  self.bounces = self.bounces.saturating_sub(1);
-@@ -486,7 +561,7 @@ pub(crate) fn pressure_tick(frame: u64) {
+@@ -486,7 +552,7 @@ pub(crate) fn pressure_tick(frame: u64) {
              refused,
              shortage,
              card_over = card_floor != 0,
@@ -222,7 +213,7 @@ index 5946e35..d2d6303 100644
              "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
               chooses); the nearest keep their detail longest"
          );
-@@ -663,15 +738,26 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
+@@ -663,21 +729,38 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
  /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
  /// a frame held, and the runtimes' own share is not reported.
  const UPSCALER_ROOM: u64 = 512 << 20;
@@ -253,7 +244,20 @@ index 5946e35..d2d6303 100644
  }
  
  /// Whether Ray Reconstruction or frame generation is on, so takes card
-@@ -722,7 +808,7 @@ pub(crate) fn share_pool() -> bool {
+ /// memory of its own ([`placement_cap`]).
+ fn upscaler_on() -> bool {
+-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
++    crate::rr::ready() || crate::dlssfg::generated_each() > 0 || xess_swap_chain()
++}
++
++/// XeSS uses a proxy swap chain selected at startup. Its memory is still
++/// required when the F10 multiplier changes or generation pauses.
++pub fn xess_swap_chain() -> bool {
++    crate::xefg::presents()
+ }
+ 
+ /// Start checking for stranded texture memory once sampled use passes the
+@@ -722,7 +805,7 @@ pub(crate) fn share_pool() -> bool {
  /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
  /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
  /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
@@ -262,7 +266,7 @@ index 5946e35..d2d6303 100644
      static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
      match TIGHT.get() {
          Some(&tight) => tight,
-@@ -904,15 +990,15 @@ mod tests {
+@@ -904,15 +987,15 @@ mod tests {
      fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
          let plain = placement_cap(EIGHT_GB_BUDGET, false);
          let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
@@ -282,7 +286,7 @@ index 5946e35..d2d6303 100644
      }
  
      #[test]
-@@ -924,10 +1010,15 @@ mod tests {
+@@ -924,10 +1007,15 @@ mod tests {
      }
  
      #[test]
@@ -301,7 +305,7 @@ index 5946e35..d2d6303 100644
      }
  
      #[test]
-@@ -937,13 +1028,14 @@ mod tests {
+@@ -937,13 +1025,14 @@ mod tests {
          let plain = compaction_threshold_for(f, false);
          assert_eq!(plain, placement_cap(f.budget, false));
          assert!(plain < f.target() - (256 << 20));
@@ -319,7 +323,7 @@ index 5946e35..d2d6303 100644
          assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
      }
  
-@@ -1046,12 +1138,12 @@ mod tests {
+@@ -1046,12 +1135,12 @@ mod tests {
      }
  
      #[test]
@@ -337,7 +341,7 @@ index 5946e35..d2d6303 100644
          // A large one a thirty-second.
          assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
      }
-@@ -1074,12 +1166,15 @@ mod tests {
+@@ -1074,12 +1163,15 @@ mod tests {
      fn only_usage_past_a_valid_budget_can_thin_near_bands_without_refusals() {
          for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
              let f = Figures { budget, system: budget, used: 0 };
@@ -354,7 +358,7 @@ index 5946e35..d2d6303 100644
              ] {
                  assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
              }
-@@ -1089,9 +1184,11 @@ mod tests {
+@@ -1089,9 +1181,11 @@ mod tests {
  
      #[test]
      fn sustained_card_overruns_raise_to_four_then_recover_through_the_margin() {
@@ -369,22 +373,17 @@ index 5946e35..d2d6303 100644
              let over = Sample { card_floor: f.pressure_floor(), ..CALM };
              let mut p = Pressure::default();
              for level in 1..=4 {
-@@ -1105,6 +1202,45 @@ mod tests {
+@@ -1105,6 +1199,40 @@ mod tests {
          }
      }
  
 +    /// #2766: capped, a card past its budget alone stops at level 2 (the
 +    /// nearest band whole) and goes back down once under the target;
-+    /// refusals still reach level 4. Uncapped (a large card, or
-+    /// LARP_NEAR_THIN_OVER_BUDGET=1) it raises to the most as before.
++    /// refusals still reach level 4.
 +    #[test]
 +    fn capped_card_overrun_holds_the_nearest_band() {
-+        assert_eq!(over_budget_floor_for(None, false), MOST_PRESSURE);
-+        assert_eq!(over_budget_floor_for(None, true), CARD_OVER_MOST);
-+        assert_eq!(over_budget_floor_for(Some("1"), true), MOST_PRESSURE);
-+        for off in ["0", " 0 ", "off", "false", "no"] {
-+            assert_eq!(over_budget_floor_for(Some(off), false), CARD_OVER_MOST, "{off:?}");
-+        }
++        assert_eq!(over_budget_floor(SHARE_UNDER), MOST_PRESSURE);
++        assert_eq!(over_budget_floor(SHARE_UNDER - 1), CARD_OVER_MOST);
 +        let f = Figures { budget: 6629 << 20, system: 6629 << 20, used: 6813 << 20 };
 +        assert!(f.over_budget());
 +        assert_eq!(f.pressure_floor_capped(MOST_PRESSURE), MOST_PRESSURE);
@@ -2494,16 +2493,20 @@ index 49723ad..e413e28 100644
  
  fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
 diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
-index 41cb1a1..59be65d 100644
+index 41cb1a1..0a02c87 100644
 --- a/crates/larp-hle/src/settings.rs
 +++ b/crates/larp-hle/src/settings.rs
-@@ -77,7 +77,12 @@ impl Opt {
+@@ -77,7 +77,16 @@ impl Opt {
      /// When a change takes effect in this run. One of the layer's own
      /// options does not go through the title's settings manager.
      fn when(&self, live: bool) -> When {
 +        // A live title reset can keep two complete alias and RT generations resident.
 +        // Persist the requested value through the normal next-start path instead.
          match self.def.when {
++            When::Now if matches!(self.def.target, Target::FrameGeneration | Target::FrameGenerator)
++                && larp_gpu::cardmem::xess_swap_chain() => {
++                When::Start("ViceCitadel: XeSS creates its frame generator at startup")
++            }
 +            When::Reset if larp_gpu::cardmem::tight_budget() => {
 +                When::Start("ViceCitadel: avoid a second render heap on a tight VRAM budget")
 +            }
