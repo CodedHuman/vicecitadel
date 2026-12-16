@@ -18,6 +18,7 @@ if (!(Test-Path $source)) {
     Invoke-Checked git @('-C',$source,'-c','core.autocrlf=false','fetch','--depth=1','https://github.com/skuza-oss/vodka.git',$pin)
     Invoke-Checked git @('-C',$source,'-c','core.autocrlf=false','checkout','--detach',$pin)
 }
+Invoke-Checked git @('-C',$source,'config','core.autocrlf','false')
 Push-Location $source
 $keys = 'RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','VODKA_BUILD_ID','CARGO_TARGET_DIR'
 $previous = @{}
