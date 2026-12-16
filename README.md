@@ -4,6 +4,8 @@
 
 The Windows build targets the RX 6700S with 8 GB of VRAM. It uses [Vodka v0.7.6](https://github.com/skuza-oss/vodka/tree/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc) and the existing Vodka launcher. Supply your own authorized title files. No additional environment overrides are needed.
 
+If upgrading from the first G14 build, keep the previous executable and choose a distinct filename for the new one. The new build isolates streamed geometry, shortens idle tile retention under pressure and uses draw history to reduce startup work. Keep the existing cache. The first visit to a new area may still hitch.
+
 1. Open [ViceCitadel Vodka G14](https://github.com/CodedHuman/vicecitadel/actions/workflows/vodka.yml). Download the **ViceCitadel-Vodka-G14** artifact from the latest successful build and extract it.
 2. Close the game. With the stock **0.7.6** installation, copy the extracted `vodka.exe` as **`vicecitadel-g14.exe`** alongside the installed `vodka.exe`. Leave the original in place. Both use the same 0.7.6 shader replacements and locally installed runtimes. If using a separate directory, keep the bundled `shader-replace` next to the new core and make your installed FSR and XeSS runtime folders available there.
 3. In the Vodka launcher, choose **Settings → Folders → VODKA core** and select `vicecitadel-g14.exe`. Keep the same Data and Cache paths. To switch back, select the original `vodka.exe`.
