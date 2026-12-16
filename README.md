@@ -1,8 +1,24 @@
 # ViceCitadel
 
+## Vodka for the 2022 Zephyrus G14
+
+The Windows build targets the RX 6700S with 8 GB of VRAM. It uses [Vodka v0.7.6](https://github.com/skuza-oss/vodka/tree/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc) and the existing Vodka launcher. Supply your own authorized title files. No additional environment overrides are needed.
+
+1. Open [ViceCitadel Vodka G14](https://github.com/CodedHuman/vicecitadel/actions/workflows/vodka.yml). Download the **ViceCitadel-Vodka-G14** artifact from the latest successful build and extract it.
+2. Close the game. With the stock **0.7.6** installation, copy the extracted `vodka.exe` as **`vicecitadel-g14.exe`** alongside the installed `vodka.exe`. Leave the original in place. Both use the same 0.7.6 shader replacements and locally installed runtimes. If using a separate directory, keep the bundled `shader-replace` next to the new core and make your installed FSR and XeSS runtime folders available there.
+3. In the Vodka launcher, choose **Settings → Folders → VODKA core** and select `vicecitadel-g14.exe`. Keep the same Data and Cache paths. To switch back, select the original `vodka.exe`.
+4. Keep the Series S profile and your preferred FSR mode. Start with the settings you intend to use throughout the session. On a tight memory budget, edits that require a renderer reset show **next start** in F10. XeSS frame generation changes also need a restart when its proxy swap chain is active.
+5. Confirm the build prefix in `launcher.log` matches the ID in `BUILD.txt`. The included `inspect_log.py` reads the final session locally. Run `py -3 inspect_log.py "path\to\launcher.log"` to see the memory pools and any live title resets.
+
+For a local build, install Git, Rustup, Visual Studio C++ x64 Build Tools and the Windows SDK with DXC. In PowerShell at the repository root run `.\vodka\build.ps1 -Test`. Rustup uses the pinned project's toolchain. Output goes under `target\ViceCitadel-<patch hash>`. The script leaves installed games, saves, runtime files and caches alone.
+
+See [the memory policy and patch design](docs/vodka-g14.md) for upstream contributions and validation limits.
+
+## Legacy MiniVI runner
+
 A Windows baseline for testing GTA VI compatibility-layer performance on the 2022 ASUS ROG Zephyrus G14 with a Radeon RX 6700S or RX 6800S and 8 GB VRAM. The [upstream evaluation](docs/upstream.md) records the pinned MiniVI revision and the pull requests it includes. ViceCitadel contains the benchmark tooling and a source reference. Supply a title build and files you are authorized to use separately.
 
-## Run in Americas Launcher
+### Run in Americas Launcher
 
 1. In **Settings → Custom Runners**, add `https://github.com/CodedHuman/vicecitadel` and select it.
 2. Use **Update Source → Build** or **Install / Update**. The build applies the runtime patch to the pinned MiniVI source and installs `target\release\victory.exe`.
@@ -12,7 +28,7 @@ If you already have a working configuration, keep it and remove `VICTORY_SUBMIT_
 
 The current runner binds ambient stencil directly from the scene depth texture, commits large readback snapshots as ranges are written, and uses the existing worker pool to copy snapshots in batches. These changes apply automatically. The [three-run follow-up](docs/upstream.md#three-run-follow-up) records the measurements and pull requests behind the changes.
 
-## Run from PowerShell
+### Run from PowerShell
 
 On Windows 11, use Git, Python 3.10+, Rustup, and Visual Studio Build Tools with the C++ desktop workload and Windows SDK. Run from the ViceCitadel checkout in PowerShell.
 
@@ -26,7 +42,7 @@ The launcher requests the Series S profile at 720p internal resolution, capped a
 
 The terminal runner lists its benchmark profiles under `py -3 scripts/g14.py run --help`. Its state defaults to `%LOCALAPPDATA%\ViceCitadel`. Use `--state D:\ViceCitadel` to move caches and saves to a different drive. Keep title files outside the checkout.
 
-## Read a run log
+### Read a run log
 
 The launch starts with `runner build`, which identifies the patched executable. Save a copy of `game.log` before starting another run. In PowerShell, from the updated ViceCitadel checkout, summarize the opening and warmed gameplay separately.
 
