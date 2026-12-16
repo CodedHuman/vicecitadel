@@ -36,7 +36,10 @@ try {
     $triple = 'x86_64-pc-windows-msvc'
     Invoke-Checked cargo @('build','--release','--locked','-p','larp','--target',$triple)
     if ($Test) {
-        foreach ($pattern in 'vicecitadel_', 'short_lived_copies_need_few_heaps', 'tight_cards_keep_a_wider_target_margin_and_smaller_reserve', 'an_eight_gb_card_keeps_room', 'capped_card_overrun', 'staggered_lifetimes_stay_within_the_bound') {
+        foreach ($pattern in 'vicecitadel_', 'short_lived_copies_need_few_heaps', 'tight_cards_keep_a_wider_target_margin_and_smaller_reserve', 'an_eight_gb_card_keeps_room', 'capped_card_overrun', 'staggered_lifetimes_stay_within_the_bound',
+            'geometry_chunks_have_4_mib', 'geometry_spares_and_put_back', 'trim_idle_card_spare_quotas',
+            'kinds_lock_independently', 'fixed_chunks_have_small_card', 'lazy_replay_can_select', 'lazy_transition_uses',
+            'predictions_need_both_ram_limits', 'heap_names_distinguish_kinds') {
             Invoke-Checked cargo @('test','--release','--locked','-p','larp-gpu','--target',$triple,'--lib',$pattern)
         }
     }
@@ -50,6 +53,11 @@ try {
     Copy-Item $patch $outDir
     Copy-Item (Join-Path $PSScriptRoot 'inspect_log.py') $outDir
     Copy-Item (Join-Path $PSScriptRoot 'build.ps1') $outDir
+    $licenses = Join-Path $outDir 'licenses'
+    New-Item -ItemType Directory -Force -Path $licenses | Out-Null
+    Copy-Item 'crates/larp-gpu/d3d12ma/LICENSE.txt' "$licenses/D3D12MA-LICENSE.txt"
+    Copy-Item 'crates/larp-gpu/d3d12ma/NOTICES.txt' "$licenses/D3D12MA-NOTICES.txt"
+    Copy-Item 'crates/larp-ultrawide/CREDITS.txt' "$licenses/VI-Ultrawide-CREDITS.txt"
     Get-ChildItem -File -Filter 'LICENSE*' | Copy-Item -Destination $outDir
     "ViceCitadel $env:VODKA_BUILD_ID based on https://github.com/skuza-oss/vodka/commit/$pin" | Set-Content "$outDir/BUILD.txt"
     Write-Host "Built $outDir"

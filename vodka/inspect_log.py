@@ -31,6 +31,14 @@ def report(lines):
     print(f"Build {build}, {len(rows)} summaries, units MiB")
     peak = max(rows, key=lambda row: row[1]["card_mb"])
     print(f"Peak {peak[1]['card_mb']} / {peak[1]['budget_mb']} at {peak[0]} UTC")
+    total = sum(d.get("budget_samples", 0) for _, d, _ in rows)
+    at = sum(d.get("at_budget_samples", 0) for _, d, _ in rows)
+    if total:
+        print(f"At or over budget including startup {at}/{total} samples ({at/total:.1%})")
+    for key in ("pc_ram_free_mb", "pc_commit_free_mb", "free_in_layer_heaps_mb"):
+        values = [d[key] for _, d, _ in rows if key in d]
+        if values:
+            print(f"{key} min={min(values)} max={max(values)}")
     print("UTC       Used  Budget  " + " ".join(f"{p:>10}" for p in POOLS) + "   Reset since previous sample")
     for stamp, fields, resets in rows:
         values = " ".join(f"{fields.get(p, '-'):>10}" for p in POOLS)
