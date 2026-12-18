@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([switch]$Test)
 $ErrorActionPreference = 'Stop'
-$pin = '0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc'
+$pin = '6a4f304a73eb96a7ba3504a956ec93f4d6527614'
 $patch = Join-Path $PSScriptRoot 'g14.patch'
 $root = Join-Path (Split-Path $PSScriptRoot) 'target'
 $hash = (Get-FileHash $patch).Hash.Substring(0,12).ToLowerInvariant()
@@ -36,12 +36,17 @@ try {
     $triple = 'x86_64-pc-windows-msvc'
     Invoke-Checked cargo @('build','--release','--locked','-p','larp','--target',$triple)
     if ($Test) {
-        foreach ($pattern in 'vicecitadel_', 'short_lived_copies_need_few_heaps', 'tight_cards_keep_a_wider_target_margin_and_smaller_reserve', 'an_eight_gb_card_keeps_room', 'capped_card_overrun', 'staggered_lifetimes_stay_within_the_bound',
-            'geometry_chunks_have_4_mib', 'geometry_spares_and_put_back', 'trim_idle_card_spare_quotas',
-            'kinds_lock_independently', 'fixed_chunks_have_small_card', 'lazy_replay_can_select', 'lazy_transition_uses',
-            'predictions_need_both_ram_limits', 'heap_names_distinguish_kinds') {
-            Invoke-Checked cargo @('test','--release','--locked','-p','larp-gpu','--target',$triple,'--lib',$pattern)
+        function Test-Selection([string]$package, [string[]]$filters) {
+            $lines = & cargo test --release --locked -p $package --target $triple --lib -- @filters
+            $result = $LASTEXITCODE
+            $lines | Write-Host
+            if ($result -ne 0 -or !($lines -match 'test result: ok. [1-9]')) { throw "Tests failed or empty for $package" }
         }
+        Test-Selection 'larp-shader' @('vicecitadel_', 'join_tests::', 'kills_go_on_is_off_on_rdna2')
+        Test-Selection 'larp-gpu' @('vicecitadel_', 'ram_idle_tests::', 'memory_saver::', 'residency_priority::',
+            'vram8::', 'effective_budget_controls_detile', 'predictions_obey_', 'predictions_need_both',
+            'lazy_replay_can_select', 'lazy_transition_uses', 'release_burst_needs_', 'release_windows_expire_',
+            'release_counter_wrap_', 'live_slab_reserve_', 'active_snapshots_and_recovery_', 'slab_sweep_skips_')
     }
     $exe = "target/$triple/release/vodka.exe"
     $shaders = @(Get-ChildItem 'target/shader-replace' -File)
