@@ -42,8 +42,8 @@ try {
             $lines | Write-Host
             if ($result -ne 0 -or !($lines -match 'test result: ok. [1-9]')) { throw "Tests failed or empty for $package" }
         }
-        Test-Selection 'larp-shader' @('vicecitadel_', 'join_tests::', 'kills_go_on_is_off_on_rdna2')
-        Test-Selection 'larp-gpu' @('vicecitadel_', 'ram_idle_tests::', 'memory_saver::', 'residency_priority::',
+        Test-Selection 'larp-shader' @('vicecitadel_', 'join_tests::', 'opt::values::', 'kills_go_on_is_off_on_rdna2')
+        Test-Selection 'larp-gpu' @('vicecitadel_', 'ram_idle_tests::', 'scratch_best_fit_', 'scratch_pool_', 'join_edges_overrides_', 'tool_and_runtime_publish_same_settings', 'memory_saver::', 'residency_priority::',
             'vram8::', 'effective_budget_controls_detile', 'predictions_obey_', 'predictions_need_both',
             'lazy_replay_can_select', 'lazy_transition_uses', 'release_burst_needs_', 'release_windows_expire_',
             'release_counter_wrap_', 'live_slab_reserve_', 'active_snapshots_and_recovery_', 'slab_sweep_skips_')
