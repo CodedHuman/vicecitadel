@@ -1,4 +1,25 @@
-# G14 memory policy
+# G14 Build 3 on Vodka 0.7.7
+
+The base is [6a4f304](https://github.com/skuza-oss/vodka/commit/6a4f304a73eb96a7ba3504a956ec93f4d6527614). Use the matching 0.7.7 launcher, runtimes and shader replacements. The source patch changes translation identity. Existing driver blobs can remain, but the first custom launch needs its own translation and pipeline preparation. The stock translator snapshot in upstream v072_cache_compat is intentionally different and is not a passing compatibility claim. No new environment variables are required or added.
+
+## Shader decisions
+
+- Adapt [#2848](https://github.com/skuza-oss/vodka/pull/2848) by HombaGay420 (50e64677) to keep joined descriptors per lane on AMD. This covers the descriptor part of #1632. RDNA 2 already leaves kills-go-on off by default. Keep the upstream lighting and water replacements. The 0.7.7 world-entry reports do not identify a confirmed culprit.
+- Resolve empty-edge skipping to off by default on RDNA 2 in the shared offline and runtime policy. Preserve explicit overrides and other GPU defaults. This precaution may cost performance.
+- Adapt [#3586](https://github.com/skuza-oss/vodka/pull/3586) by Neutralepflaume (7436c234), from soothad in eldavier888/vodka 13e6cae and conewaffler in larpcity/larp #6596, GPL-3.0-or-later. On RDNA 2 only, consider moving repeated pure arithmetic in the ActivateRays compute program (39f0e9aeb156a61c). Retain the pass only if it merges at least 3,000 instructions and 20% of the live program. The fixed hash guard avoids copying the IR of other programs. A report of a prolonged slowdown on RX 6600 motivated this change. No per-program trace establishes this as the cause on RX 6700S.
+
+## Memory and startup
+
+- Adapt hodenbaer's [#3679](https://github.com/skuza-oss/vodka/pull/3679) (3e8e725d) automatically on effective budgets up to 8 GiB. Limit optional predictions and detile scratch growth at 80%, restrict new growth to one arena at 88%, skip prewarming at 93%, and release idle reserves at 97%. [#3680](https://github.com/skuza-oss/vodka/pull/3680) (dc624419) fills the fullest same-frame arena that fits. CPU fallback can increase under load.
+- Adapt [#3687](https://github.com/skuza-oss/vodka/pull/3687) (22068ee7) and [#3688](https://github.com/skuza-oss/vodka/pull/3688) (3948dd9b), also by hodenbaer. Scale RT instance-table reserves and retire idle cursors without dropping active references. After a 128 MiB release burst near the budget target, halve automatic unused texture retention temporarily. Retracing the route may incur extra uploads.
+- From [VGLALALA/vodka-rdna #233](https://github.com/VGLALALA/vodka-rdna/pull/233) (904ba86b, jaxe, GPL-3.0-or-later), shorten idle copy retention on systems with up to 24 GiB installed RAM and prioritize depth and render resources over upload buffers using D3D12 eviction hints. Windows controls actual eviction. Keep 0.7.7's reusable copy slabs, pressure policy, geometry pools and fast-bcpack decoder. Do not layer a second heap allocator onto the same copies.
+- Keep the G14 F10 restart protection, XeSS reservation and selective startup. With no explicit lazy choice, Auto uses history from 1,024 draws onward. The official launcher supplies an explicit choice. With lazy enabled, replay drawn keys by default and gate predictions on RAM and VRAM. This overlaps #3689. Leave thread priorities and worker counts at upstream defaults because CPU sizing in RDNA #236 still obeys memory throttles. No forced worker increase.
+
+The historical notes below describe earlier revisions only. Build 3 replaces their patch. Windows tests cover policies and synthetic inputs. They cannot validate in-game shader output, sustained frame times or crash recovery. For a single-session check, start a save, drive through a populated area for 20 minutes and check the log for base frame times and memory pressure. Keep the prior build available if world entry fails.
+
+The complete source inputs are the [base archive](https://github.com/skuza-oss/vodka/archive/6a4f304a73eb96a7ba3504a956ec93f4d6527614.zip), [patch](../vodka/g14.patch) and [build script](../vodka/build.ps1). Upstream GPL and third-party notices apply.
+
+## Historical builds 1 and 2
 
 The build manages renderer resets and long-session memory pressure separately. A live renderer reset may allocate a second set of render targets while the first is still resident. Over a longer session, sparsely occupied copy heaps may also keep more memory allocated than their live buffers require.
 
@@ -17,7 +38,3 @@ The build manages renderer resets and long-session memory pressure separately. A
 - Adapt [#2155](https://github.com/skuza-oss/vodka/pull/2155) at `8b47c5e8bf36ead96e03962bb225eb2c9aeb4557` for reuse of freed ranges in copy heaps. Preserve resource lifetime tracking and stale-range clearing, with the growth guard applied at the new heap creation site. Neither patch requires a user-supplied environment variable.
 
 These changes are experimental. Reuse may add clearing work, tighter admission may increase PCIe reads, and fewer retained textures can increase streaming. A Windows build and allocator tests cannot establish frame rate or VRAM savings on the laptop. Check a sustained drive and a busy mission using the same settings. Confirm that changing mirror quality shows next start and does not produce an immediate second heap. Compare base frame times, Copies, AliasPool and RayTracing after 10 and 25 minutes. A lower pressure level alone is insufficient because the streaming policy also changed.
-
-## Source
-
-Vodka and the adapted code are distributed under GPLv3. The complete inputs are the [pinned source](https://github.com/skuza-oss/vodka/archive/0f331e0875b1fec4acfb663a098a4d4bd7bc0fdc.zip), [local patch](../vodka/g14.patch) and [build script](../vodka/build.ps1). The script fetches the exact revision and checks that the patch applies before compilation. Upstream notices apply to their respective components.
