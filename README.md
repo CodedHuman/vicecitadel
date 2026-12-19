@@ -2,15 +2,13 @@
 
 ## Vodka for the 2022 Zephyrus G14
 
-The Windows build targets the RX 6700S with 8 GB of VRAM. It uses [Vodka v0.7.7](https://github.com/skuza-oss/vodka/tree/6a4f304a73eb96a7ba3504a956ec93f4d6527614) and the existing Vodka launcher. Supply your own authorized title files. No additional environment overrides are needed.
+**Build 4** targets the RX 6700S with 8 GB VRAM and 16 GB system RAM. It uses [Vodka 0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1) and its launcher. Supply your own authorized title files. No new environment overrides are required.
 
-**Build 3** uses a custom RDNA 2 shader translator. Expect one shader and pipeline rebuild. Keep your cache and leave the previous runner and its matching shader pack together for fallback. Skip running stock 0.7.7 preparation before selecting the custom core.
-
-1. Open [ViceCitadel Vodka G14](https://github.com/CodedHuman/vicecitadel/actions/workflows/vodka.yml). Download the **ViceCitadel-Vodka-G14** artifact from the latest successful build and extract it.
-2. Close the game. With the stock **0.7.7** installation, copy the extracted `vodka.exe` as **`vicecitadel-g14-v3.exe`** alongside the installed `vodka.exe`. Leave the original in place. Do not pair this executable with a 0.7.6 shader pack. Both use the same 0.7.7 shader replacements and locally installed runtimes. If using a separate directory, keep the bundled `shader-replace` next to the new core and make your installed FSR and XeSS runtime folders available there.
-3. In the Vodka launcher, choose **Settings → Folders → VODKA core** and select `vicecitadel-g14-v3.exe`. Keep the same Data and Cache paths. To switch back, select the original `vodka.exe`.
-4. Use Series S. For reduced pipeline replay, turn on Lazy Pipeline Compilation in the launcher. First encounters may hitch. The launcher passes its explicit choice to the core. Start with the settings you intend to use throughout the session. On a tight memory budget, edits that require a renderer reset show **next start** in F10. XeSS frame generation changes also need a restart when its proxy swap chain is active.
-5. Confirm the build prefix in `launcher.log` matches the ID in `BUILD.txt`. The included `inspect_log.py` reads the final session locally. Run `py -3 inspect_log.py "path\to\launcher.log"` to see the memory pools and any live title resets.
+1. Save the previous runner folder with its matching shader replacements and runtimes. The [Build 3 source and instructions](https://github.com/CodedHuman/vicecitadel/tree/f4e47014124c57b419261f4c6e07e21553f1035e) remain available.
+2. Install the official Windows 0.8.1 package. Before shader preparation, extract the [Build 4 artifact](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342/artifacts/17296474689). Copy its `vodka.exe` alongside the stock executable as `vicecitadel-g14-v4.exe`. Use the 0.8.1 shader-replace folder. The artifact includes the matching pack if needed.
+3. Choose **Settings → Launcher → Folders → VODKA core**. Select `vicecitadel-g14-v4.exe`. If the launcher warns about the different build ID, choose **Keep selected core**. Leave the Data and Cache paths unchanged.
+4. Keep your working graphics settings. Enable Lazy Pipeline Compilation for shorter replay if desired. First visits to new scenes may hitch. Expect shader translation and pipeline preparation on first launch from Build 3. Preparing the stock core first can duplicate work.
+5. Confirm `66fbf7e154fd` in the build ID in `launcher.log`. Use `py -3 inspect_log.py "path\to\launcher.log"` for a local memory summary. For fallback use the saved Build 3 installation and reselect its core.
 
 For a local build, install Git, Rustup, Visual Studio C++ x64 Build Tools and the Windows SDK with DXC. In PowerShell at the repository root run `.\vodka\build.ps1 -Test`. Rustup uses the pinned project's toolchain. Output goes under `target\ViceCitadel-<patch hash>`. The script leaves installed games, saves, runtime files and caches alone.
 

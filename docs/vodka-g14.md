@@ -1,4 +1,24 @@
-# G14 Build 3 on Vodka 0.7.7
+# G14 Build 4 on Vodka 0.8.1
+
+[Source archive](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](../vodka/g14.patch) · [Build script](../vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342)
+
+Build 3 was reported to stay mostly below 6 GB with less sustained degradation on the G14. This is a user observation, not a measured result for Build 4.
+
+## Integration choices
+
+- Keep the 0.8.0 CPU, streaming, AMD terrain and ray-query fixes and the 0.8.1 package version. The launcher hotfix comes from the official 0.8.1 distribution. ViceCitadel builds only the core and matching shaders.
+- Retain the Build 3 RDNA 2 shader guards and ActivateRays optimization. Run shared-value placement before the new final branch cleanup so the AMD plain-branch normalization still runs after placement. Use the upstream best-fit detile allocator, including its tie-order test. Apply the depth-plane residency hint at the new lazy creation site.
+- Adapt the block-local boolean optimization from [JonasGMorsch #4113](https://github.com/skuza-oss/vodka/pull/4113) at a7eccdd38979c6226f8fff8bc1dfd9067fd356a5. Scope it to RDNA 2 irradiance-cache shade (a53a7977fe762268) and verification (5a51983c7d66607b). Within those two shaders, keep one-bit AND, OR and XOR results local to each basic block. The other shader profiles stay unchanged by this optimization. The PR's broader RX 6800 results cannot predict RX 6700S performance. The compiler may emit extra instructions.
+- Keep the established memory guards. Avoid extra offline worker concurrency from #4292 on the 16 GB laptop given its previous RAM and commit pressure. Keep stock reusable slabs and budget accounting. No new allocator, speculative budget increase, fast-math list or global shader switch is enabled.
+- First launch from the custom 0.7.7 build can retranslate shaders and prepare pipelines. Keep the cache for reusable entries. Custom translator source fingerprints differ from the official verified profiles. Do not regenerate the stock compatibility pins to mask this.
+
+## Validation
+
+Windows CI passed 14 selected shader tests and 46 selected GPU tests. The archive SHA-256 is `9a8898ea8870107b3786b56f7a9af69554c1db21925bb2c38e37ac6f81cb3354`.
+
+The build script selects shader and GPU library tests, including GI scope and operand width, value placement, offline/runtime settings parity, memory pressure and scratch allocation. These do not exercise real AMD hardware. During ordinary gameplay, watch for night lighting artifacts, stalls after sustained driving, and increasing memory use. No version comparison is required.
+
+## Build 3 history (0.7.7)
 
 The base is [6a4f304](https://github.com/skuza-oss/vodka/commit/6a4f304a73eb96a7ba3504a956ec93f4d6527614). Use the matching 0.7.7 launcher, runtimes and shader replacements. The source patch changes translation identity. Existing driver blobs can remain, but the first custom launch needs its own translation and pipeline preparation. The stock translator snapshot in upstream v072_cache_compat is intentionally different and is not a passing compatibility claim. No new environment variables are required or added.
 
@@ -17,7 +37,7 @@ The base is [6a4f304](https://github.com/skuza-oss/vodka/commit/6a4f304a73eb96a7
 
 The historical notes below describe earlier revisions only. Build 3 replaces their patch. Windows tests cover policies and synthetic inputs. They cannot validate in-game shader output, sustained frame times or crash recovery. For a single-session check, start a save, drive through a populated area for 20 minutes and check the log for base frame times and memory pressure. Keep the prior build available if world entry fails.
 
-The complete source inputs are the [base archive](https://github.com/skuza-oss/vodka/archive/6a4f304a73eb96a7ba3504a956ec93f4d6527614.zip), [patch](../vodka/g14.patch) and [build script](../vodka/build.ps1). Upstream GPL and third-party notices apply.
+The complete source inputs are the [base archive](https://github.com/skuza-oss/vodka/archive/6a4f304a73eb96a7ba3504a956ec93f4d6527614.zip), [Build 3 patch and build script](https://github.com/CodedHuman/vicecitadel/tree/f4e47014124c57b419261f4c6e07e21553f1035e/vodka). Upstream GPL and third-party notices apply.
 
 ## Historical builds 1 and 2
 
