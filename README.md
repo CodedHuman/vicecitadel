@@ -2,13 +2,13 @@
 
 ## Vodka for the 2022 Zephyrus G14
 
-**Build 4** targets the RX 6700S with 8 GB VRAM and 16 GB system RAM. It uses [Vodka 0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1) and its launcher. Supply your own authorized title files. No new environment overrides are required.
+**Build 5** targets the RX 6700S with 8 GB VRAM and 16 GB system RAM. It uses [Vodka 0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1) and its launcher. Supply your own authorized title files. No new environment overrides are required.
 
-1. Save the previous runner folder with its matching shader replacements and runtimes. The [Build 3 source and instructions](https://github.com/CodedHuman/vicecitadel/tree/f4e47014124c57b419261f4c6e07e21553f1035e) remain available.
-2. Install the official Windows 0.8.1 package. Before shader preparation, extract the [Build 4 artifact](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342/artifacts/17296474689). Copy its `vodka.exe` alongside the stock executable as `vicecitadel-g14-v4.exe`. Use the 0.8.1 shader-replace folder. The artifact includes the matching pack if needed.
-3. Choose **Settings → Launcher → Folders → VODKA core**. Select `vicecitadel-g14-v4.exe`. If the launcher warns about the different build ID, choose **Keep selected core**. Leave the Data and Cache paths unchanged.
-4. Keep your working graphics settings. Enable Lazy Pipeline Compilation for shorter replay if desired. First visits to new scenes may hitch. Expect shader translation and pipeline preparation on first launch from Build 3. Preparing the stock core first can duplicate work.
-5. Confirm `66fbf7e154fd` in the build ID in `launcher.log`. Use `py -3 inspect_log.py "path\to\launcher.log"` for a local memory summary. For fallback use the saved Build 3 installation and reselect its core.
+1. Keep your working [Build 4](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342/artifacts/17296474689) core. Continue with the same Windows Vodka 0.8.1 installation and matching shader-replace folder.
+2. Extract the [Build 5 archive](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770/artifacts/17414191506) separately. Copy its `vodka.exe` next to the previous core as `vicecitadel-g14-v5.exe`.
+3. In **Settings → Launcher → Folders → VODKA core**, select `vicecitadel-g14-v5.exe`. Choose **Keep selected core** if prompted. Keep your Data and Cache paths and graphics settings. The Build 4 translator is unchanged. The launcher may still check or prepare pipelines.
+4. Confirm `1ffa05214e06` in the build ID in `launcher.log`. If textures are stale or missing, reselect Build 4. Hardware results are pending.
+5. Run `py -3 inspect_log.py "path\to\launcher.log"` from the extracted archive for a memory summary. From the repo, `py -3 tools/session_windows.py "path\to\launcher.log"` aligns FPS and waits with memory by minute.
 
 For a local build, install Git, Rustup, Visual Studio C++ x64 Build Tools and the Windows SDK with DXC. In PowerShell at the repository root run `.\vodka\build.ps1 -Test`. Rustup uses the pinned project's toolchain. Output goes under `target\ViceCitadel-<patch hash>`. The script leaves installed games, saves, runtime files and caches alone.
 

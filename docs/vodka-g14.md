@@ -1,6 +1,36 @@
-# G14 Build 4 on Vodka 0.8.1
+# G14 Build 5 on Vodka 0.8.1
 
-[Source archive](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](../vodka/g14.patch) · [Build script](../vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342)
+[Base source](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](../vodka/g14.patch) · [Build script](../vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770)
+
+## Why this build
+
+Two Build 4 sessions used 1080p, FSR Performance and XeSS 2x. The first used two levels down for textures and the second one. The scenes differed, so the runs cannot isolate the impact of texture quality. All times below are UTC. The FPS figures are medians of periodic reports within a minute. Memory percentages count budget samples, including loading and menus.
+
+| Session | Early or recovered base / displayed FPS | Late base / displayed FPS | At or above budget across session | Final VRAM report in MiB |
+| --- | --- | --- | --- | --- |
+| Dec 20 | 30 / 59.7 at 07:30 | 13.2 / 26.7 at 08:24 | 21.1% | 7615 / 7028 |
+| Dec 21 | 25.3 / 47.5 at 05:45 | 13.7 / 27.0 at 05:59 | 33.4% | 6802 / 7054 |
+
+On Dec 20, the final report included 1054 MiB of geometry and 1080 MiB of ray tracing, with 763 of 790 MiB of RT slab space leased. Dropping idle caches alone cannot recover those live allocations. On Dec 21 free system RAM fell to 490 MiB earlier in the session. Only 2 of the last 900 samples reached the VRAM budget. At 05:59 the 727 logged hitches had median waits of 36.5 ms for presentation, 27.9 ms for GPU work and 0 ms for pipeline creation. Those are separate distributions among slow frames. The logs establish neither a leak nor the driver-level cause of the waits.
+
+## Build 5 changes
+
+- Adapt [all3n1k #4800](https://github.com/skuza-oss/vodka/pull/4800) at fcba2c9. Pool eligible read-only title textures separately from movable streamed textures to reduce individual residency requests. Count both allocators' growth since the last DXGI sample. ViceCitadel enables this automatically on valid effective budgets through 8 GiB. Stop authorizing new pool blocks when unused space reaches 64 MiB or projected use exceeds 93.75% of budget. Existing holes remain available. Disable the shim's second allocation attempt for these textures when growth is refused. Oversized resources and placement failures use the previous committed path. These checks govern optional growth and cannot cap total VRAM.
+- Adapt [LOLQQ1 #4699](https://github.com/skuza-oss/vodka/pull/4699) at 8c2b534. Under physical RAM or commit pressure, notify a storage worker to clear cached decoded data and bypass cache fills until recovery. Active copies retain their references. The configured decoded cache was 192 MiB. Repeated reads may require extra CPU work.
+- Start distant texture pressure at 91% and 94% of the effective budget. Release those steps below 89% and 92% with the existing frame timers. The nearest band retains its chosen detail under these preventive steps. They do not stack with the user's texture reduction. With two levels down, neither early step takes additional mips. The existing emergency response remains available.
+- Keep Build 4's translator and RT lifetime rules. No new launcher flags. [#4926](https://github.com/skuza-oss/vodka/pull/4926) motivates earlier intervention but a fixed 7 GiB trigger can exceed the laptop's Windows budget. The broader [#4911](https://github.com/skuza-oss/vodka/pull/4911) governor and [RDNA #461](https://github.com/VGLALALA/vodka-rdna/pull/461) command scheduling changes remain separate to avoid simultaneous residency and barrier changes.
+
+## Verification and limitations
+
+Windows CI passed 14 selected shader tests, 2 storage tests and 56 GPU tests. The WARP test permits an early return on unsupported hosts. Three Python tests passed locally. The [artifact](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770/artifacts/17414191506) SHA-256 reported by GitHub and the upload step is `5ca944cb9951734aa0558a8f8914d5d28b9b4c6a094d1bd4645534392afd38ec`.
+
+The upstream placement PR is opt-in and its driver trace was on NVIDIA. This G14 build enables a constrained variant without an extra switch. Watch for stale or missing textures after driving through multiple areas and for longer stalls if decoding repeats. Keep Build 4 installed. Windows CI cannot validate actual RX 6700S performance or visual correctness.
+
+Run `py -3 tools/session_windows.py "path\to\launcher.log"` from this repository for the final session. The report groups memory windows by their end minute. A dash means no matching report. Slack measures unused title heap space and can exceed the admission threshold as textures are released. The tool reads logs locally and does not print local paths. Run `py -3 -m unittest discover -s tools` for its tests.
+
+## G14 Build 4 on Vodka 0.8.1
+
+[Source archive](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](https://github.com/CodedHuman/vicecitadel/blob/ef84ff62173af8ff756bc65fbf4430a881553c45/vodka/g14.patch) · [Build script](https://github.com/CodedHuman/vicecitadel/blob/ef84ff62173af8ff756bc65fbf4430a881553c45/vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342)
 
 Build 3 was reported to stay mostly below 6 GB with less sustained degradation on the G14. This is a user observation, not a measured result for Build 4.
 
