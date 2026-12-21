@@ -1,8 +1,297 @@
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index 8679996..9763121 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -351,14 +351,46 @@ static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc,
+     return false;
+ }
+ 
+-// A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
+-// back where it cannot be made. (LarpCity PR #5691.)
++// How a texture is made in its piece: in the legacy `state`, or, with `layout` 0 or more, through
++// ID3D12Device10 in that barrier layout, as a title's own texture is (`larp_d3d12ma_title_texture`).
++struct Making {
++    D3D12_RESOURCE_STATES state;
++    INT32 layout;
++};
++
++static HRESULT create_placed(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc, Making making,
++                             ID3D12Resource** texture) {
++    if (making.layout < 0)
++        return device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, making.state, nullptr,
++                                            IID_PPV_ARGS(texture));
++    ID3D12Device10* device10 = nullptr;
++    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device10));
++    if (FAILED(hr)) return hr;
++    D3D12_RESOURCE_DESC1 desc1 = {};
++    desc1.Dimension = desc->Dimension;
++    desc1.Alignment = desc->Alignment;
++    desc1.Width = desc->Width;
++    desc1.Height = desc->Height;
++    desc1.DepthOrArraySize = desc->DepthOrArraySize;
++    desc1.MipLevels = desc->MipLevels;
++    desc1.Format = desc->Format;
++    desc1.SampleDesc = desc->SampleDesc;
++    desc1.Layout = desc->Layout;
++    desc1.Flags = desc->Flags;
++    hr = device10->CreatePlacedResource2(piece->heap, piece->allocation->GetOffset(), &desc1,
++                                         static_cast<D3D12_BARRIER_LAYOUT>(making.layout), nullptr, 0, nullptr,
++                                         IID_PPV_ARGS(texture));
++    device10->Release();
++    return hr;
++}
++
++// A texture of `desc` made as `making` says, placed at `piece`, which it holds from then on; the
++// piece is given back where it cannot be made. (LarpCity PR #5691.)
+ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
+-                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
++                       Making making, ID3D12Resource** texture) {
+     (void)heaps;
+     *texture = nullptr;
+-    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+-                                              IID_PPV_ARGS(texture));
++    HRESULT hr = create_placed(device, piece, desc, making, texture);
+     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+     // The texture holds the piece now; where it does not, this gives the piece back.
+     piece->Release();
+@@ -373,7 +405,7 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
+ // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
+ // `larp_d3d12ma_texture`'s, without the 4.
+ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+-                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
++                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, Making making, BOOL grow,
+                      ID3D12Resource** texture, UINT32* how) {
+     *texture = nullptr;
+     *how = 0;
+@@ -384,6 +416,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+     const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
+     int pool = -1;
+     if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
++        // A dedicated heap buys no reuse. Return to the original async
++        // committed path for these title textures.
++        if (making.layout >= 0) return E_OUTOFMEMORY;
+         D3D12MA::ALLOCATION_DESC own = {};
+         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+         own.ExtraHeapFlags = holds(target);
+@@ -397,7 +432,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                    (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+-        if (FAILED(hr) && !grow) {
++        if (FAILED(hr) && !grow && making.layout < 0) {
+             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+             *how = 1;
+@@ -406,7 +441,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+     if (FAILED(hr)) return hr;
+     Piece* piece = piece_for(heaps, allocation, pool);
+     if (!piece) return E_OUTOFMEMORY;
+-    return made_at(heaps, device, piece, desc, state, texture);
++    return made_at(heaps, device, piece, desc, making, texture);
+ }
+ 
+ // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
+@@ -416,7 +451,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+ // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
+ // device said it places on 4 KiB and then does not is placed at the default alignment.
+ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+-                              D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
++                              Making making, BOOL grow, ID3D12Resource** texture,
+                               UINT64* bytes, UINT32* how, UINT64* saved) {
+     D3D12_RESOURCE_DESC desc = *asked;
+     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
+@@ -424,7 +459,7 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
+     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+     if (on_4k(heaps, device, &desc, &info)) {
+         *bytes = info.SizeInBytes;
+-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
++        if (SUCCEEDED(place(heaps, device, &desc, &info, true, making, grow, texture, how))) {
+             *how += 4;
+             *saved = whole.SizeInBytes - info.SizeInBytes;
+             return S_OK;
+@@ -432,7 +467,7 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
+         desc.Alignment = 0;
+     }
+     *bytes = whole.SizeInBytes;
+-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
++    return place(heaps, device, &desc, &whole, false, making, grow, texture, how);
+ }
+ 
+ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+@@ -442,7 +477,25 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
+     *how = 0;
+     *saved = 0;
+     *bytes = 0;
+-    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
++    return guarded([&] { return texture_placed(heaps, device, asked, Making{state, -1}, grow, texture, bytes, how, saved); });
++}
++
++// A title's own read-only texture, in barrier `layout`, placed as `larp_d3d12ma_texture` places one
++// (`how`, `bytes`, `saved` as its). Made committed, each such texture was an allocation of the graphics
++// kernel's, made resident (paged in) on its own: while the title streams, those page-ins set the card's
++// driver to work that holds the kernel's locks for 40 to 50 ms, and the present waits behind them.
++extern "C" HRESULT larp_d3d12ma_title_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                                                 INT32 layout, BOOL grow, ID3D12Resource** texture, UINT64* bytes,
++                                                 UINT32* how, UINT64* saved) {
++    *texture = nullptr;
++    *how = 0;
++    *saved = 0;
++    *bytes = 0;
++    if (layout < 0) return E_INVALIDARG;
++    return guarded([&] {
++        return texture_placed(heaps, device, asked, Making{D3D12_RESOURCE_STATE_COMMON, layout}, grow, texture, bytes,
++                              how, saved);
++    });
+ }
+ 
+ // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
+@@ -634,7 +687,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+         *bytes = 0;
+         return E_OUTOFMEMORY;
+     }
+-    return made_at(heaps, device, piece, &desc, state, texture);
++    return made_at(heaps, device, piece, &desc, Making{state, -1}, texture);
+ }
+ 
+ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
 diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
-index b7b62bd..6fc808f 100644
+index b7b62bd..c449ef1 100644
 --- a/crates/larp-gpu/src/cardmem.rs
 +++ b/crates/larp-gpu/src/cardmem.rs
-@@ -792,7 +792,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+@@ -121,6 +121,38 @@ pub(crate) struct Figures {
+     pub(crate) used: u64,
+ }
+ 
++// The DXGI limit can be below 7 GiB on the G14. Act on a fraction
++// of this frame's effective budget, keeping the closest band intact.
++// The existing consecutive-frame counters reject single-frame spikes.
++// Never use the early floor to hold emergency levels after a spill.
++fn streaming_floor(f: Figures, previous: u32) -> u32 {
++    let base = f.pressure_floor();
++    if f.budget == 0 || f.budget > 8 << 30 || base > 2 {
++        return base;
++    }
++    let load = f.used.min(f.budget) * 100;
++    let high = if previous >= 2 { 92 } else { 94 };
++    let low = if previous >= 1 { 89 } else { 91 };
++    let early = if load >= f.budget * high { 2 } else { u32::from(load >= f.budget * low) };
++    early.max(base)
++}
++
++#[test]
++fn vicecitadel_streaming_retains_near_detail_and_recovers() {
++    let sample = |percent: u64| Figures { budget: 7000 << 20, system: 8192 << 20, used: (70 * percent) << 20 };
++    for (load, previous, expected) in [(90,0,0), (91,0,1), (90,1,1), (88,1,0), (94,1,2),
++        (93,2,2), (91,2,1), (93,4,2), (101,0,4)] {
++        let floor = streaming_floor(sample(load), previous);
++        assert_eq!(floor, expected);
++        if load < 97 {
++            assert_eq!(adaptive_drop(floor, 3), 0);
++        }
++    }
++    assert_eq!(streaming_floor(Figures { budget: 0, ..sample(99) }, 4), 0);
++    let big = Figures { budget: 12000 << 20, system: 12000 << 20, used: 11400 << 20 };
++    assert_eq!(streaming_floor(big, 0), big.pressure_floor());
++}
++
+ impl Figures {
+     /// What the layer aims to stay under: the budget less a thirty-second
+     /// of it, at least [`MARGIN_LEAST`].
+@@ -177,13 +209,15 @@ struct Look {
+     at: Option<Instant>,
+     figures: Option<Figures>,
+     heaps: u64,
++    /// The title's own textures' heaps (`crate::texheap::title_bytes`).
++    title: u64,
+     slabs: u64,
+     placed: u64,
+     over_since: Option<u64>,
+ }
+ 
+ static LOOK: Mutex<Look> = Mutex::new(Look {
+-    frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, over_since: None,
++    frame: 0, at: None, figures: None, heaps: 0, title: 0, slabs: 0, placed: 0, over_since: None,
+ });
+ 
+ /// The figures of this frame and the streamed textures' heaps' bytes at the
+@@ -205,6 +239,7 @@ fn refresh_look(l: &mut Look) {
+     l.slabs = crate::ownedslab::stats().1;
+     l.record(frame, fresh_figures());
+     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
++    l.title = crate::texheap::title_bytes().map_or(0, |[heaps, _]| heaps);
+     l.placed = 0;
+     l.at = Some(Instant::now());
+     add(LOOKS, 1);
+@@ -490,10 +525,14 @@ pub(crate) fn pressure_tick(frame: u64) {
+     let valid_card = pressure_figures(card);
+     let next_budget = valid_card
+         .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+-    let card_floor = valid_card.map(|f| f.pressure_floor());
++    let card_floor = valid_card.map(|f| streaming_floor(f, p.level));
+     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
++    // Below target an early floor must not block recovery from a higher
++    // level just because the title pool is busy. Preserve the real reading
++    // for telemetry and the original rule for missing/over-target samples.
++    let recovery_pool = if valid_card.is_some_and(|f| f.used <= f.target()) { 0 } else { pool_milli };
+     let shortage = shortage(refused, delta.space, budget, next_budget);
+-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
++    if let Some(level) = p.step(Sample { refused: shortage, pool_milli: recovery_pool, card_floor }) {
+         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+         tracing::info!(
+             level,
+@@ -501,7 +540,7 @@ pub(crate) fn pressure_tick(frame: u64) {
+             budget_mb = budget >> 20,
+             refused,
+             shortage,
+-            card_over = card_floor.is_some_and(|floor| floor != 0),
++            card_over = valid_card.is_some_and(|f| f.used > f.target()),
+             card_over_budget = card_floor == Some(MOST_PRESSURE),
+             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+              chooses); the nearest keep their detail longest"
+@@ -574,6 +613,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+         .map_or((0, 0, None), |([_, pooled, all, taken], pools)| {
+             (pooled, taken.saturating_sub(all.saturating_sub(pooled)), Some(pool_free_mb(pools)))
+         });
++    let [title_heaps, title_taken] = crate::texheap::title_bytes().unwrap_or_default();
+     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
+     let a = crate::hostmem::now();
+     let pools = a
+@@ -613,6 +653,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+         window_refused = interval.refused,
+         heaps_mb = mb(heaps),
+         taken_mb = mb(taken),
++        title_heaps_mb = mb(title_heaps),
++        title_taken_mb = mb(title_taken),
+         kept_mb = mb(crate::mips::kept_bytes()),
+         moved,
+         moved_mb = mb(moved_bytes),
+@@ -674,15 +716,20 @@ pub fn texture_drop_status() -> String {
+     }
+ }
+ 
+-/// Price both texture and DEFAULT copy heap growth since the DXGI sample.
+-/// Published and in-flight slab capacity are counted once in reserved().
++/// Price texture heap growth (the streamed textures' and the title's own,
++/// `crate::texheap::title_bytes`) and DEFAULT copy heap growth since the DXGI
++/// sample. Published and in-flight slab capacity are counted once in reserved().
+ pub(crate) fn may_grow(bytes: u64) -> bool {
+-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
++    let heaps = |b: Option<[u64; 2]>| b.map(|[heaps, _]| heaps);
++    let now = [heaps(crate::texheap::bytes()), heaps(crate::texheap::title_bytes())];
++    may_grow_after(look(), now, crate::ownedslab::reserved(), bytes)
+ }
+ 
+-fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
++/// `heaps`: the streamed and the title's texture heaps' bytes now.
++fn may_grow_after(l: Look, heaps: [Option<u64>; 2], slabs: u64, bytes: u64) -> bool {
+     let Some(f) = l.figures else { return true };
+-    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
++    let since = |now: Option<u64>, then: u64| now.map_or(0, |now| now.saturating_sub(then));
++    let grown = since(heaps[0], l.heaps).saturating_add(since(heaps[1], l.title));
+     fits_growth(f.target(), f.used, l.placed, grown, slabs.saturating_sub(l.slabs), bytes)
+ }
+ 
+@@ -792,7 +839,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
  /// Whether Ray Reconstruction or frame generation is on, so takes card
  /// memory of its own ([`placement_cap`]).
  fn upscaler_on() -> bool {
@@ -15,7 +304,7 @@ index b7b62bd..6fc808f 100644
  }
  
  /// Start checking for stranded texture memory once sampled use passes the
-@@ -834,7 +838,7 @@ pub(crate) fn share_pool() -> bool {
+@@ -834,7 +885,7 @@ pub(crate) fn share_pool() -> bool {
  /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
  /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
  /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
@@ -24,6 +313,86 @@ index b7b62bd..6fc808f 100644
      static TIGHT: OnceLock<bool> = OnceLock::new();
      cached_tight_budget(&TIGHT, figures)
  }
+@@ -898,6 +949,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+     let named: u64 = by.iter().sum();
+     by[Class::Required as usize] += f.used.saturating_sub(named);
+     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
++    let title_heaps = crate::texheap::title_bytes().map_or(String::new(), |[heaps, taken]| {
++        format!("; the title's texture objects' heaps: {} MB, {} MB of them taken", mb(heaps), mb(taken))
++    });
+     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+         let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+         let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
+@@ -913,7 +967,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+     });
+     format!(
+         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
++         is with the required){heaps}{title_heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+          placed {} on 4 KiB, {} MB less than at 64 KiB",
+         mb(f.target()),
+@@ -997,7 +1051,7 @@ mod tests {
+         // 64 MiB of heap growth since the look, and copies admitted since.
+         let grown = 64 << 20;
+         let at_look = GIB;
+-        let heaps = Some(at_look + grown);
++        let heaps = [Some(at_look + grown), None];
+         let mut l = Look { figures: Some(f), heaps: at_look, ..Look::default() };
+         assert!(may_grow_after(l, heaps, 0, room - grown));
+         l.placed = 1;
+@@ -1006,17 +1060,46 @@ mod tests {
+         assert!(may_grow_after(Look::default(), heaps, u64::MAX, u64::MAX));
+     }
+ 
++    /// Two growth requests between budget samples: the second is priced with
++    /// the first's heap, whichever allocator made it, and the title's heaps
++    /// never offset the streamed ones' baseline.
++    #[test]
++    fn two_growths_between_samples_are_both_priced() {
++        let block = 128 << 20;
++        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
++        // Room for one more block and a little, not two.
++        let f = Figures { used: f.target() - block - (block >> 1), ..f };
++        let l = Look { figures: Some(f), heaps: GIB, title: 2 * GIB, ..Look::default() };
++        let at_look = [Some(GIB), Some(2 * GIB)];
++        assert!(may_grow_after(l, at_look, 0, block), "the first fits");
++        // The title's allocator made its block; the next request of either kind is refused.
++        let title_grew = [Some(GIB), Some(2 * GIB + block)];
++        assert!(!may_grow_after(l, title_grew, 0, block), "a second title block");
++        assert!(!may_grow_after(l, title_grew, 0, block >> 1 | 1), "a streamed block past the room");
++        assert!(may_grow_after(l, title_grew, 0, block >> 1), "what is left still fits");
++        // The streamed allocator grew first: the title's next block is refused.
++        let streamed_grew = [Some(GIB + block), Some(2 * GIB)];
++        assert!(!may_grow_after(l, streamed_grew, 0, block));
++        // A title heap given back since the look is no credit for the streamed ones.
++        let title_shrank = [Some(GIB + block), Some(GIB)];
++        assert!(!may_grow_after(l, title_shrank, 0, block));
++        // Before the title's first texture its heaps are unknown and add nothing.
++        let none_yet = Look { title: 0, ..l };
++        assert!(may_grow_after(none_yet, [Some(GIB), None], 0, block));
++    }
++
+     #[test]
+     fn slab_growth_and_in_flight_capacity_are_priced_once() {
+         let slab = 16 << 20;
+         let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+         f.used = f.target() - slab - 3;
+         let l = Look { figures: Some(f), slabs: GIB, heaps: GIB, placed: 1, ..Look::default() };
+-        assert!(may_grow_after(l, Some(GIB + 2), GIB, slab));
+-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, slab));
+-        assert!(may_grow_after(l, Some(GIB + 2), GIB + slab, 0));
+-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, 1));
+-        assert!(may_grow_after(l, Some(GIB + 2), 0, slab));
++        let heaps = [Some(GIB + 2), None];
++        assert!(may_grow_after(l, heaps, GIB, slab));
++        assert!(!may_grow_after(l, heaps, GIB + slab, slab));
++        assert!(may_grow_after(l, heaps, GIB + slab, 0));
++        assert!(!may_grow_after(l, heaps, GIB + slab, 1));
++        assert!(may_grow_after(l, heaps, 0, slab));
+     }
+ 
+     #[cfg(windows)]
 diff --git a/crates/larp-gpu/src/detile_gpu.rs b/crates/larp-gpu/src/detile_gpu.rs
 index d445e14..0c486c1 100644
 --- a/crates/larp-gpu/src/detile_gpu.rs
@@ -120,10 +489,68 @@ index d540425..11aac39 100644
              static SAID: AtomicBool = AtomicBool::new(false);
              if !SAID.swap(true, Relaxed) {
 diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
-index 6e441d7..0ddd571 100644
+index 6e441d7..a7e7328 100644
 --- a/crates/larp-gpu/src/heaps.rs
 +++ b/crates/larp-gpu/src/heaps.rs
-@@ -447,6 +447,7 @@ pub(crate) fn second() {
+@@ -352,9 +352,44 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
+ // Publish the entire reserve policy at once to growth and return paths.
+ static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
+ static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++// Fixed-capacity subscriber list so low-RAM notification never allocates
++// while the host is already under memory pressure.
++const MAX_LOW_RAM_CALLBACKS: usize = 8;
++static ON_LOW_RAM: Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]> =
++    Mutex::new([None; MAX_LOW_RAM_CALLBACKS]);
++
++/// Whether the last RAM headroom sample put the host under memory pressure.
++pub fn low_ram() -> bool {
++    LOW_RAM.load(Ordering::Acquire)
++}
++
++/// Registers a callback invoked on the host's per-second housekeeping tick
++/// while [`low_ram`] is `true`. Callbacks run on the present thread, so they
++/// must stay non-blocking and defer heavy deallocation.
++pub fn on_low_ram(callback: fn()) {
++    register_low_ram_callback(&ON_LOW_RAM, callback);
++}
+ 
+-pub(crate) fn low_ram() -> bool {
+-    LOW_RAM.load(Ordering::Relaxed)
++fn register_low_ram_callback(table: &Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]>, callback: fn()) {
++    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(slot) = guard.iter_mut().find(|slot| slot.is_none()) {
++        *slot = Some(callback);
++    } else {
++        debug_assert!(false, "ON_LOW_RAM callback table full");
++    }
++}
++
++fn notify_low_ram_from(table: &Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]>) {
++    let callbacks = *table.lock().unwrap_or_else(|e| e.into_inner());
++    for callback in callbacks.into_iter().flatten() {
++        callback();
++    }
++}
++
++fn step_ram_pressure(state: &std::sync::atomic::AtomicBool, headroom: Option<(u64, u64)>) -> bool {
++    let ram = ram_pressure(state.load(Ordering::Acquire), headroom);
++    state.store(ram, Ordering::Release);
++    ram
+ }
+ 
+ // Adapted from JamesCicada's #1675. The arena and upload reserve share
+@@ -438,15 +473,16 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
+ /// Freeing a heap can enter the driver, so release after unlocking the table.
+ pub(crate) fn second() {
+     let headroom = crate::pipeline::avail_memory_headroom();
+-    let ram = ram_pressure(low_ram(), headroom);
+-    LOW_RAM.store(ram, Ordering::Relaxed);
++    let ram = step_ram_pressure(&LOW_RAM, headroom);
+     if ram {
+         crate::pager::reclaim_kept();
++        notify_low_ram_from(&ON_LOW_RAM);
+     }
+     let video = crate::host::host().and_then(|h| h.video_memory());
      let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
      UPLOAD_SPARES.store(limit, Ordering::Relaxed);
      crate::detile_gpu::trim_idle();
@@ -131,6 +558,42 @@ index 6e441d7..0ddd571 100644
      let pressure = limit < UPLOAD_LIMIT;
      if !pressure && !crate::perf_flags::upload_heap_retain() {
          return;
+@@ -995,6 +1031,35 @@ mod tests {
+         assert_eq!(upload_spares(false, None, Some([0, 0, 0, 76]), 1), UPLOAD_LIMIT);
+     }
+ 
++    #[test]
++    fn low_ram_subscribers_fire_when_pressure_state_is_active() {
++        static HITS: AtomicUsize = AtomicUsize::new(0);
++        fn first() {
++            HITS.fetch_add(1, Ordering::Relaxed);
++        }
++        fn second_cb() {
++            HITS.fetch_add(10, Ordering::Relaxed);
++        }
++
++        let gib = 1 << 30;
++        let state = std::sync::atomic::AtomicBool::new(false);
++        let table = Mutex::new([None; MAX_LOW_RAM_CALLBACKS]);
++        register_low_ram_callback(&table, first);
++        register_low_ram_callback(&table, second_cb);
++
++        assert!(!step_ram_pressure(&state, Some((2 * gib, 2 * gib))));
++        assert_eq!(HITS.load(Ordering::Relaxed), 0);
++
++        assert!(step_ram_pressure(&state, Some((gib, 8 * gib))));
++        notify_low_ram_from(&table);
++        assert_eq!(HITS.load(Ordering::Relaxed), 11);
++
++        // Hysteresis keeps pressure active below 3 GiB and clears at 3 GiB.
++        assert!(step_ram_pressure(&state, Some((3 * gib - 1, 8 * gib))));
++        assert!(!step_ram_pressure(&state, Some((3 * gib, 3 * gib))));
++        assert!(!state.load(Ordering::Acquire));
++    }
++
+     #[test]
+     fn only_over_budget_cards_use_the_short_spare_timeout() {
+         use crate::cardmem::Figures;
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
 index 9b57c63..f17d15e 100644
 --- a/crates/larp-gpu/src/host.rs
@@ -257,11 +720,37 @@ index 9b57c63..f17d15e 100644
          note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
          Some((buffer, heap, data.cast()))
      }
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index b3d6572..5a7d360 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -342,6 +342,13 @@ pub(crate) fn now() -> Account {
+     let streamed_free = heaps.saturating_sub(taken);
+     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
+     free[Place::Card as usize] += streamed_free;
++    // The title's texture objects placed in heaps of their own
++    // (`crate::texheap::title_texture`): their live pieces are texture
++    // objects, the rest of their heaps free space; neither is streamed, and
++    // `streamed_free` (what compaction may take back) leaves them out.
++    let [title_heaps, title_taken] = crate::texheap::title_bytes().unwrap_or_default();
++    pools[Pool::Textures as usize][Place::Card as usize] += title_taken;
++    free[Place::Card as usize] += title_heaps.saturating_sub(title_taken);
+     Account { pools, free, streamed_free }
+ }
+ 
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 460a157..a54a678 100644
+index 460a157..2db86d5 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -147,6 +147,9 @@ pub mod wcheap;
+@@ -30,6 +30,7 @@ pub mod nvprofile;
+ mod pix;
+ mod made;
+ mod heaps;
++pub use heaps::{low_ram, on_low_ram};
+ mod refill;
+ mod sparse;
+ pub mod cardmem;
+@@ -147,6 +148,9 @@ pub mod wcheap;
  pub mod wcdemand;
  #[cfg(feature = "diagnostics")]
  mod writers;
@@ -720,7 +1209,7 @@ index 0000000..a9e34e5
 +    }
 +}
 diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
-index 861c423..5a099c7 100644
+index 861c423..a10ea56 100644
 --- a/crates/larp-gpu/src/resource.rs
 +++ b/crates/larp-gpu/src/resource.rs
 @@ -497,6 +497,7 @@ impl Twin {
@@ -739,7 +1228,32 @@ index 861c423..5a099c7 100644
      crate::host::name(&texture, || {
          format!("depth twin {}x{} f{}", d.width, d.height, d.format)
      });
-@@ -2769,6 +2771,9 @@ fn host_texture(
+@@ -2637,6 +2639,24 @@ fn host_texture(
+     };
+     let pooled = std::cell::Cell::new(false);
+     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
++    // A read-only title texture is placed in a heap that stays
++    // (`crate::texheap::title_texture`): made
++    // committed, each was a kernel allocation paged in on its own, and those
++    // page-ins held the present up behind the card's driver. Refused, it is
++    // made committed below, as before.
++    if crate::texheap::title_placeable(
++        d.flags,
++        plain.SampleDesc.Count,
++        !casts.is_empty(),
++        clear_value.is_some(),
++        in_pool.is_some(),
++    ) && crate::texheap::title_textures_placed()
++        && let Some(t) = crate::texheap::title_texture(host, &plain, state as i32)
++    {
++        name(&t, false);
++        crate::host::note_texture(what, &t);
++        return Some((t, Box::default()));
++    }
+     // A read-only texture (no target, depth or unordered flag) is created
+     // not resident and handed to the paging queue, the host queues waiting
+     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
+@@ -2769,6 +2789,9 @@ fn host_texture(
              // (One placed in the alias pool's heap is counted with the heap.)
              if !pooled.get() {
                  crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
@@ -911,6 +1425,309 @@ index d5bb486..4ad0697 100644
      // Textures the title placed there leave `crate::texevents`.
      crate::texevents::released(windows.bound(title), size.max(1));
      note_windows(windows);
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index ba42535..4b390bd 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -55,6 +55,17 @@ unsafe extern "C" {
+         how: *mut u32,
+         saved: *mut u64,
+     ) -> HRESULT;
++    fn larp_d3d12ma_title_texture(
++        heaps: *mut c_void,
++        device: *mut c_void,
++        desc: *const D3D12_RESOURCE_DESC,
++        layout: i32,
++        grow: i32,
++        texture: *mut *mut c_void,
++        bytes: *mut u64,
++        how: *mut u32,
++        saved: *mut u64,
++    ) -> HRESULT;
+     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
+     // LarpCity PR #5691: heap compaction.
+@@ -231,6 +242,134 @@ pub(crate) fn texture(
+     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+ }
+ 
++/// Use dedicated pools only on the target class of small cards.
++pub(crate) fn title_textures_placed() -> bool {
++    crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.budget <= 8 << 30)
++}
++
++// Leave room for RT and geometry bursts. Reuse remains possible with
++// any amount of slack. A fragmented pool cannot keep growing unchecked.
++fn title_growth_room(f: Option<crate::cardmem::Figures>, totals: Option<[u64; 2]>, block: u64) -> bool {
++    let (Some(f), Some([held, live])) = (f, totals) else { return false };
++    f.budget != 0 && f.budget <= 8 << 30 && live <= held
++        && held - live < 64 << 20
++        && f.used.saturating_add(block) <= f.budget - f.budget / 16
++}
++
++#[test]
++fn vicecitadel_title_growth_stops_before_spill_and_on_fragmentation() {
++    use crate::cardmem::Figures;
++    let mib = 1 << 20;
++    let card = |used| Some(Figures { used: used * mib, system: 7040 * mib, budget: 7040 * mib });
++    let ok = Some([256 * mib, 200 * mib]);
++    assert!(title_growth_room(card(6568), ok, 32 * mib));
++    assert!(!title_growth_room(card(6569), ok, 32 * mib));
++    assert!(!title_growth_room(card(6000), Some([256 * mib, 192 * mib]), 32 * mib));
++    assert!(!title_growth_room(card(6000), None, 32 * mib));
++    assert!(!title_growth_room(None, ok, 32 * mib));
++}
++
++/// Whether a title texture object of these properties may be placed in a
++/// heap that stays: read-only (no target, depth or unordered access), one
++/// sample, no castable formats, no clear value, and not in the title's
++/// alias pool. Every other texture keeps its own path.
++pub(crate) fn title_placeable(flags: u32, samples: u32, castable: bool, cleared: bool, in_alias_pool: bool) -> bool {
++    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
++    flags & TARGET_DEPTH_UNORDERED == 0 && samples == 1 && !castable && !cleared && !in_alias_pool
++}
++
++/// The title's own textures have an allocator of their own: the pools'
++/// compaction (`crate::mips` `compact`) moves only the layer's textures,
++/// and a heap that held one of the title's would never empty for it. Its
++/// heaps are counted apart ([`title_bytes`]): as the title's texture
++/// objects in the account (`crate::hostmem` `now`), and in the card's
++/// growth check (`crate::cardmem` `may_grow`), never as streamed textures,
++/// whose free space compaction could take back.
++static TITLE_ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
++
++fn title_allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
++    if let Some(a) = TITLE_ALLOCATOR.get() {
++        return a.as_ref();
++    }
++    // The block size is the streamed allocator's, chosen once for the run
++    // from the card's budget then (`allocator`); the title's heaps keep it.
++    let block = allocator(host)?.block;
++    TITLE_ALLOCATOR
++        .get_or_init(|| {
++            // SAFETY: as in `allocator`.
++            let made = unsafe {
++                (|| -> windows::core::Result<Allocator> {
++                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
++                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
++                    let mut allocator = std::ptr::null_mut();
++                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
++                    Ok(Allocator { raw: allocator, block })
++                })()
++            };
++            match made {
++                Ok(allocator) => {
++                    tracing::info!(
++                        "title textures: the title's read-only textures placed in heaps that stay (top block {} MiB)",
++                        block >> 20
++                    );
++                    Some(allocator)
++                }
++                Err(e) => {
++                    tracing::warn!(error = %e, "title textures: no allocator: they are made committed");
++                    None
++                }
++            }
++        })
++        .as_ref()
++}
++
++/// A title's own read-only texture of `desc` (the host's layout) in
++/// barrier `layout`, placed in a piece of a heap that stays. Made
++/// committed, each was a kernel allocation paged in on its own, and while
++/// the title streams those page-ins set the card's driver to work that
++/// holds the kernel's locks for 40 to 50 ms: the present waits behind them
++/// (a drive's trace, six hitches of seven). `None` where the allocator or
++/// the host refuses it: the caller makes it committed, as before.
++pub(crate) fn title_texture(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, layout: i32) -> Option<ID3D12Resource> {
++    let allocator = title_allocator(host)?;
++    let mut texture = std::ptr::null_mut();
++    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
++    let grow = title_growth_room(crate::cardmem::figures(), title_bytes(), allocator.block)
++        && crate::cardmem::may_grow(allocator.block);
++    // SAFETY: the allocator and the device are live; `desc` is a whole
++    // description the caller holds; the out pointers are ours.
++    let made = unsafe {
++        larp_d3d12ma_title_texture(
++            allocator.raw,
++            host.device.as_raw(),
++            desc,
++            layout,
++            grow.into(),
++            &mut texture,
++            &mut bytes,
++            &mut how,
++            &mut saved,
++        )
++    };
++    if made.is_err() || texture.is_null() {
++        if !grow {
++            return None;
++        }
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| {
++            tracing::warn!(
++                error = %windows::core::Error::from(made),
++                bytes,
++                "title textures: one could not be placed in a heap: made committed (said once)"
++            );
++        });
++        return None;
++    }
++    crate::made::at("title texture placed in a heap", bytes);
++    // SAFETY: a reference the call gave us.
++    Some(unsafe { ID3D12Resource::from_raw(texture) })
++}
++
+ /// The bytes of the heaps on the card and, of them, those in pieces taken
+ /// (the allocator's own counts); `None` before the first texture. A piece
+ /// given back is free space of its heap, for the next texture: the heap
+@@ -245,6 +384,17 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
+     Some([heaps, taken])
+ }
+ 
++/// [`bytes`] of the title's own textures' heaps ([`title_texture`]):
++/// their bytes on the card and, of them, those in pieces taken; `None`
++/// before the first, and always with the path off.
++pub(crate) fn title_bytes() -> Option<[u64; 2]> {
++    let allocator = TITLE_ALLOCATOR.get()?.as_ref()?;
++    let (mut heaps, mut taken) = (0u64, 0u64);
++    // SAFETY: as in `bytes`.
++    unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
++    Some([heaps, taken])
++}
++
+ /// The heap `texture` was placed in, as a number (never 0); `None` for a
+ /// texture with a heap of its own, or one not placed here.
+ /// (LarpCity PR #5691: heap compaction.)
+@@ -371,6 +521,11 @@ fn sample_blocks(allocator: Option<&Allocator>) -> Option<([u64; 4], PoolBytes)>
+ mod tests {
+     use super::*;
+ 
++    /// The tests that call the shim on a device take this first: its failure
++    /// switch (`larp_d3d12ma_fail_growths`) is one for the process.
++    #[cfg(windows)]
++    static SHIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
+     #[test]
+     fn missing_allocator_has_no_pool_sample() {
+         assert_eq!(sample_blocks(None), None);
+@@ -471,6 +626,7 @@ mod tests {
+     /// (LarpCity PR #5691.)
+     #[test]
+     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
++        let _shim = SHIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         use windows::Win32::Foundation::E_OUTOFMEMORY;
+         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+         use windows::Win32::Graphics::Direct3D12::*;
+@@ -543,6 +699,107 @@ mod tests {
+         }
+     }
+ 
++    /// Only read-only, single-sample, uncast, uncleared textures outside the
++    /// alias pool are placed for the title; each other kind keeps its path.
++    #[test]
++    fn only_plain_read_only_title_textures_are_placed() {
++        assert!(title_placeable(0, 1, false, false, false));
++        // DENY_SHADER_RESOURCE and other flags past the first three are no bar.
++        assert!(title_placeable(0x8, 1, false, false, false));
++        for flags in [0x1, 0x2, 0x4, 0x7] {
++            assert!(!title_placeable(flags, 1, false, false, false), "flags {flags:#x}");
++        }
++        assert!(!title_placeable(0, 4, false, false, false), "multisample");
++        assert!(!title_placeable(0, 1, true, false, false), "castable");
++        assert!(!title_placeable(0, 1, false, true, false), "clear value");
++        assert!(!title_placeable(0, 1, false, false, true), "alias pool");
++    }
++
++    /// A title texture is placed in its barrier layout, through
++    /// `ID3D12Device10`, and its piece is given back with it; a negative
++    /// layout is refused before the allocator is touched. On WARP.
++    #[cfg(windows)]
++    #[test]
++    fn a_title_texture_is_placed_in_its_layout_and_given_back() {
++        let _shim = SHIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        use windows::Win32::Foundation::E_INVALIDARG;
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC};
++        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 256,
++            Height: 256,
++            DepthOrArraySize: 1,
++            MipLevels: 9,
++            Format: DXGI_FORMAT_BC7_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let (mut bytes, mut how, mut saved) = (0, 0, 0);
++        let mut texture = std::ptr::null_mut();
++        // SAFETY: a negative layout returns before any pointer but the outs is read.
++        let refused = unsafe {
++            larp_d3d12ma_title_texture(
++                std::ptr::null_mut(),
++                std::ptr::null_mut(),
++                &desc,
++                -1,
++                1,
++                &mut texture,
++                &mut bytes,
++                &mut how,
++                &mut saved,
++            )
++        };
++        assert_eq!(refused, E_INVALIDARG);
++        assert!(texture.is_null());
++        // SAFETY: as in the test above.
++        unsafe {
++            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
++                eprintln!("no WARP adapter: skipped");
++                return;
++            };
++            let mut device: Option<ID3D12Device> = None;
++            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
++                eprintln!("no WARP device: skipped");
++                return;
++            }
++            let device = device.expect("device");
++            if device.cast::<ID3D12Device10>().is_err() {
++                eprintln!("no ID3D12Device10: skipped");
++                return;
++            }
++            let mut heaps = std::ptr::null_mut();
++            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
++            let taken = || {
++                let (mut all, mut taken) = (0, 0);
++                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
++                taken
++            };
++            larp_d3d12ma_title_texture(
++                heaps,
++                device.as_raw(),
++                &desc,
++                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0,
++                1,
++                &mut texture,
++                &mut bytes,
++                &mut how,
++                &mut saved,
++            )
++            .ok()
++            .expect("placed");
++            let texture = ID3D12Resource::from_raw(texture);
++            assert!(bytes > 0 && taken() >= bytes);
++            assert_eq!(texture.GetDesc().MipLevels, 9);
++            assert_eq!(texture.GetDesc().Format, DXGI_FORMAT_BC7_UNORM);
++            drop(texture);
++            assert_eq!(taken(), 0, "the piece is given back with the texture");
++        }
++    }
++
+     #[test]
+     fn streaming_blocks_require_budget_and_headroom() {
+         const GIB: u64 = 1 << 30;
 diff --git a/crates/larp-gpu/src/vendor.rs b/crates/larp-gpu/src/vendor.rs
 index bbd9bd7..55935df 100644
 --- a/crates/larp-gpu/src/vendor.rs
@@ -1056,6 +1873,328 @@ index 0000000..49ed309
 +        assert_eq!(select(true, 0, budget).limit(3), 3);
 +    }
 +}
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 59b9641..b5a9f00 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -710,10 +710,30 @@ fn spawn_workers(
+     (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
+ }
+ 
++static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
++
++/// Signals a dstorage worker to drop the decoded zlib working set off the
++/// present thread while the host is under RAM pressure.
++fn reclaim_on_low_ram() {
++    if !inflate_cache::has_cached_bytes() {
++        return;
++    }
++    inflate_cache::request_release();
++    if let Some(scheduler) = SCHEDULER.get() {
++        if let Ok(lanes) = scheduler.lanes.try_lock() {
++            drop(lanes);
++            scheduler.work.notify_one();
++        } else {
++            // A worker or submitter currently holds `lanes`; wake any sleeping
++            // worker too, and the host's next 1 s tick retries if needed.
++            scheduler.work.notify_all();
++        }
++    }
++}
++
+ /// The scheduler, with its workers started on first use; `None` if not
+ /// even one worker could start.
+ fn scheduler() -> Option<&'static Scheduler> {
+-    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+     static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
+     *STARTED.get_or_init(|| {
+         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
+@@ -780,6 +800,7 @@ fn scheduler() -> Option<&'static Scheduler> {
+             burst = burst_started,
+             "dstorage: workers"
+         );
++        larp_gpu::on_low_ram(reclaim_on_low_ram);
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(stats::report);
+         Some(scheduler)
+@@ -913,6 +934,12 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool)
+     let _ = set_worker_priority(base, burst);
+     let mut lanes = scheduler.lock();
+     loop {
++        if inflate_cache::take_release_request() {
++            drop(lanes);
++            inflate_cache::release_under_pressure();
++            lanes = scheduler.lock();
++            continue;
++        }
+         let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
+             Some(job) => job,
+             None => {
+@@ -922,8 +949,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool)
+                     drop(lanes);
+                     let restored = set_worker_priority(base, burst);
+                     lanes = scheduler.lock();
+-                    if restored {
+-                        current = base;
++                    if restored || inflate_cache::release_requested() {
++                        if restored {
++                            current = base;
++                        }
+                         continue;
+                     }
+                     // Avoid spinning when the OS rejects demotion; retry on the
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index 910ed44..d64aeaf 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -4,7 +4,7 @@
+ use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
+ use std::cell::RefCell;
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ const SHARDS: usize = 16;
+@@ -86,10 +86,37 @@ fn insert_and_collect(
+     decoded: &Arc<Vec<u8>>,
+     limit: usize,
+     retired: &mut Vec<Arc<Vec<u8>>>,
+-) {
++) -> (usize, usize) {
+     debug_assert!(retired.is_empty());
+     let _ = retired.try_reserve_exact(MAX_ENTRIES);
+-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
++    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
++    let before = guard.used;
++    if is_low_ram() {
++        return (before, before);
++    }
++    guard.insert(key, decoded.clone(), limit, retired);
++    (before, guard.used)
++}
++
++fn record_cached_delta(before: usize, after: usize) {
++    if after > before {
++        CACHED_BYTES.fetch_add(after - before, Relaxed);
++    } else if before > after {
++        let diff = before - after;
++        let _ = CACHED_BYTES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(diff)));
++    }
++}
++
++fn is_low_ram() -> bool {
++    #[cfg(test)]
++    if let Some(low) = tests::LOW_RAM.get() {
++        return low;
++    }
++    larp_gpu::low_ram()
++}
++
++fn effective_limit(configured: usize, low_ram: bool) -> usize {
++    if low_ram { 0 } else { configured }
+ }
+ 
+ fn allocate_output(
+@@ -161,18 +188,61 @@ fn budget() -> usize {
+ }
+ 
+ static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
++static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
++static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
++
++pub(super) fn has_cached_bytes() -> bool {
++    CACHED_BYTES.load(Relaxed) > 0
++}
++
++pub(super) fn request_release() {
++    RELEASE_PENDING.store(true, Release);
++}
++
++pub(super) fn release_requested() -> bool {
++    RELEASE_PENDING.load(Acquire)
++}
++
++pub(super) fn take_release_request() -> bool {
++    RELEASE_PENDING.swap(false, AcqRel)
++}
++
++#[cold]
++fn release_decoded_bytes() -> usize {
++    let Some(shards) = CACHE.get() else {
++        return 0;
++    };
++    let mut released = 0usize;
++    for shard in shards {
++        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
++        let old = std::mem::take(&mut *guard);
++        drop(guard);
++        released += old.used;
++        drop(old);
++    }
++    if released > 0 {
++        let _ = CACHED_BYTES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(released)));
++    }
++    released
++}
+ 
+ /// Give back disposable decoded blocks under resource pressure. In-flight
+ /// copies own their Arcs. Drop each shard outside its lock, before the next.
+ #[cold]
+ pub(super) fn release_decoded() {
+-    if let Some(shards) = CACHE.get() {
+-        for shard in shards {
+-            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+-            let old = std::mem::take(&mut *guard);
+-            drop(guard);
+-            drop(old);
+-        }
++    let _ = release_decoded_bytes();
++}
++
++/// Proactively drops cached decoded blocks on a worker thread when the GPU
++/// host reports system RAM pressure, before allocations fail with OOM.
++#[cold]
++pub(super) fn release_under_pressure() {
++    let released = release_decoded_bytes();
++    if released > 0 {
++        tracing::info!(
++            released_mb = released >> 20,
++            "dstorage: released decoded zlib working set under RAM pressure"
++        );
+     }
+ }
+ 
+@@ -255,7 +325,7 @@ pub(super) struct Miss(Option<(Key, usize)>);
+ /// handle. A new open always receives a fresh generation, even at the same
+ /// path and object address. Memory sources can be overwritten between reads.
+ pub(super) fn lookup(request: &Request) -> Lookup {
+-    lookup_with_limit(request, budget())
++    lookup_with_limit(request, effective_limit(budget(), is_low_ram()))
+ }
+ 
+ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
+@@ -299,6 +369,9 @@ impl Miss {
+     /// Promote a verified disk hit using the same key, admission limits and
+     /// retirement path as a fresh inflate. A failed copy is just a cache miss.
+     pub(super) fn remember_stored(self, bytes: &[u8]) {
++        if is_low_ram() {
++            return;
++        }
+         let Some((key, limit)) = self.0 else { return };
+         let size = key.size as usize;
+         let mut data = Vec::new();
+@@ -338,8 +411,12 @@ impl Miss {
+ 
+     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
+         let decoded = Arc::new(data);
++        if is_low_ram() {
++            return decoded;
++        }
+         RETIRED.with_borrow_mut(|retired| {
+-            insert_and_collect(shard(&key), key, &decoded, limit, retired);
++            let (before, after) = insert_and_collect(shard(&key), key, &decoded, limit, retired);
++            record_cached_delta(before, after);
+             retired.clear();
+         });
+         decoded
+@@ -546,6 +623,7 @@ pub(super) mod tests {
+     thread_local! {
+         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+         pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
++        pub(in super::super) static LOW_RAM: Cell<Option<bool>> = const { Cell::new(None) };
+     }
+ 
+     fn compressed(len: usize) -> Vec<u8> {
+@@ -1252,4 +1330,88 @@ pub(super) mod tests {
+         assert_ne!(original, other);
+         assert_ne!(original, key(2));
+     }
++
++    #[test]
++    fn low_ram_bypasses_lookup_and_blocks_cache_population_until_recovery() {
++        assert_eq!(effective_limit(MIB, false), MIB);
++        assert_eq!(effective_limit(MIB, true), 0);
++        assert_eq!(effective_limit(0, false), 0);
++
++        // Use a unique payload so parallel tests never share this memory key.
++        let payload = vec![0x7au8; 4096];
++        let mut buf = vec![0u8; zlib_rs::compress_bound(payload.len())];
++        let (stream, code) = zlib_rs::compress_slice(&mut buf, &payload, Default::default());
++        assert_eq!(code, zlib_rs::ReturnCode::Ok);
++        let src = stream.to_vec();
++        let (request, key) = memory_request(&src, 4096);
++        let cached = || shard(&key).lock().unwrap().data.contains_key(&key);
++
++        LIMIT.set(Some(MIB));
++        LOW_RAM.set(Some(true));
++        let mut out = vec![0xa5u8; 4096];
++        let req = Request { destination: out.as_mut_ptr().cast(), ..request };
++        assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
++        execute(&req, Some(&Destination::Title)).unwrap();
++        assert_eq!(out, payload);
++        assert!(!cached(), "low RAM must not populate the decoded working set");
++
++        // A Miss created right before RAM pressure started must also skip insertion.
++        let racing_key = Key { size: 4096, ..self::key(u64::MAX - 1) };
++        Miss(Some((racing_key, MIB))).remember_stored(&[0x55; 4096]);
++        assert!(!shard(&racing_key).lock().unwrap().data.contains_key(&racing_key));
++        let _ = Miss::remember(racing_key, MIB, vec![0x55; 4096]);
++        assert!(!shard(&racing_key).lock().unwrap().data.contains_key(&racing_key));
++
++        // Once RAM pressure clears, caching resumes normally.
++        LOW_RAM.set(Some(false));
++        execute(&req, Some(&Destination::Title)).unwrap();
++        assert!(cached());
++        assert!(matches!(lookup(&req), Lookup::Hit(_)));
++
++        // Re-entering low RAM bypasses even existing hits until reclaimed.
++        LOW_RAM.set(Some(true));
++        assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
++
++        LOW_RAM.set(None);
++        LIMIT.set(None);
++    }
++
++    #[test]
++    fn low_ram_release_request_reclaims_cached_bytes_and_preserves_in_flight_arcs() {
++        const CHILD: &str = "LARP_TEST_DSTORAGE_LOW_RAM_RECLAIM";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
++                .env(CHILD, "1")
++                .output()
++                .unwrap();
++            let stdout = String::from_utf8_lossy(&output.stdout);
++            assert!(
++                output.status.success() && stdout.contains("1 passed;"),
++                "{stdout}{}",
++                String::from_utf8_lossy(&output.stderr)
++            );
++            return;
++        }
++
++        assert!(!has_cached_bytes());
++        let first = Key { size: 4096, ..key(10) };
++        let second = Key { size: 4096, ..key(11) };
++        let active = Miss::remember(first, MIB, vec![0x11; 4096]);
++        let idle = Arc::downgrade(&Miss::remember(second, MIB, vec![0x22; 4096]));
++        assert!(has_cached_bytes());
++        assert!(CACHED_BYTES.load(Relaxed) >= 8192);
++
++        request_release();
++        assert!(release_requested());
++        assert!(take_release_request());
++        assert!(!take_release_request());
++
++        release_under_pressure();
++        assert!(!has_cached_bytes());
++        assert_eq!(CACHED_BYTES.load(Relaxed), 0);
++        assert!(idle.upgrade().is_none());
++        assert_eq!(Arc::strong_count(&active), 1);
++        assert_eq!(active.as_slice(), &[0x11; 4096]);
++    }
+ }
 diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
 index c321e01..bbb6c94 100644
 --- a/crates/larp-hle/src/settings.rs
