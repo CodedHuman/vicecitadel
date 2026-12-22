@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([switch]$Test)
 $ErrorActionPreference = 'Stop'
-$pin = 'da4549a766325faecbd58d7c0b830b1614d2b44b'
+$pin = 'e71f45ab581e2a6e4562e3dd4413ee72a29add5b'
 $patch = Join-Path $PSScriptRoot 'g14.patch'
 $root = Join-Path (Split-Path $PSScriptRoot) 'target'
 $hash = (Get-FileHash $patch).Hash.Substring(0,12).ToLowerInvariant()
@@ -43,8 +43,8 @@ try {
             if ($result -ne 0 -or !($lines -match 'test result: ok. [1-9]')) { throw "Tests failed or empty for $package" }
         }
         Test-Selection 'larp-shader' @('vicecitadel_', 'join_tests::', 'opt::values::', 'kills_go_on_is_off_on_rdna2')
-        Test-Selection 'larp-hle' @('low_ram_bypasses_', 'low_ram_release_request_')
-        Test-Selection 'larp-gpu' @('low_ram_subscribers_', 'ram_pressure_requires_', 'two_growths_between_samples_',
+        Test-Selection 'larp-hle' @('pressure_wakes_a_worker_', 'pressure_frees_the_buffers_', 'pressure_releases_cache_ownership_')
+        Test-Selection 'larp-gpu' @('input_copy_pool_', 'fg_headroom_', 'fg_margin_streak_', 'fg_reserve_holds_', 'fg_emergencies_', 'every_packing_order_', 'ram_pressure_requires_', 'two_growths_between_samples_',
             'only_plain_read_only_title_', 'a_title_texture_is_placed_', 'heap_growth_check_counts_', 'present_max_inflight_', 'vicecitadel_', 'ram_idle_tests::', 'only_split_depth_formats_', 'scratch_best_fit_', 'scratch_pool_', 'join_edges_overrides_', 'tool_and_runtime_publish_same_settings', 'memory_saver::', 'residency_priority::',
             'vram8::', 'effective_budget_controls_detile', 'predictions_obey_', 'predictions_need_both',
             'lazy_replay_can_select', 'lazy_transition_uses', 'release_burst_needs_', 'release_windows_expire_',
