@@ -2,13 +2,13 @@
 
 ## Vodka for the 2022 Zephyrus G14
 
-**Build 5** targets the RX 6700S with 8 GB VRAM and 16 GB system RAM. It uses [Vodka 0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1) and its launcher. Supply your own authorized title files. No new environment overrides are required.
+**Build 6** targets the Radeon RX 6700S with 8 GB VRAM and 16 GB system RAM. Supply your own authorized title files.
 
-1. Keep your working [Build 4](https://github.com/CodedHuman/vicecitadel/actions/runs/50455378342/artifacts/17296474689) core. Continue with the same Windows Vodka 0.8.1 installation and matching shader-replace folder.
-2. Extract the [Build 5 archive](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770/artifacts/17414191506) separately. Copy its `vodka.exe` next to the previous core as `vicecitadel-g14-v5.exe`.
-3. In **Settings → Launcher → Folders → VODKA core**, select `vicecitadel-g14-v5.exe`. Choose **Keep selected core** if prompted. Keep your Data and Cache paths and graphics settings. The Build 4 translator is unchanged. The launcher may still check or prepare pipelines.
-4. Confirm `1ffa05214e06` in the build ID in `launcher.log`. If textures are stale or missing, reselect Build 4. Hardware results are pending.
-5. Run `py -3 inspect_log.py "path\to\launcher.log"` from the extracted archive for a memory summary. From the repo, `py -3 tools/session_windows.py "path\to\launcher.log"` aligns FPS and waits with memory by minute.
+1. Keep the [Build 5 installation](https://github.com/CodedHuman/vicecitadel/tree/13853fe9e4bc92b22c4bea43689e1b17356a3f81) intact. Use the official [Vodka 0.9.0 Windows package](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) for the launcher and runtimes.
+2. Extract the [Build 6 archive](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140/artifacts/17530221601) separately. Place its `vodka.exe` beside the stock core as `vicecitadel-g14-v6.exe`. Use the matching 0.9.0 shader-replace files. The archive includes them.
+3. Select the new executable under **VODKA core** in launcher settings. Choose **Keep selected core** if prompted. Do this before preparing shaders. Retain your existing Data and Cache paths. Expect shader and pipeline preparation on first launch after upgrading.
+4. Confirm `0448dde2d8eb` in the launcher's build ID. Keep your working settings. No new environment overrides are needed. For missing textures or visual issues, keep the log and use the saved 0.8.1 installation with Build 5.
+5. Use `py -3 inspect_log.py "path\to\launcher.log"` in the archive for a memory summary. From the repository use `py -3 tools/session_windows.py --xess-active "path\to\launcher.log"` for paired XeSS rates.
 
 For a local build, install Git, Rustup, Visual Studio C++ x64 Build Tools and the Windows SDK with DXC. In PowerShell at the repository root run `.\vodka\build.ps1 -Test`. Rustup uses the pinned project's toolchain. Output goes under `target\ViceCitadel-<patch hash>`. The script leaves installed games, saves, runtime files and caches alone.
 

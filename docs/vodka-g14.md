@@ -1,6 +1,42 @@
-# G14 Build 5 on Vodka 0.8.1
+# G14 Build 6 on Vodka 0.9.0
 
-[Base source](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](../vodka/g14.patch) · [Build script](../vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770)
+[Base](https://github.com/skuza-oss/vodka/tree/e71f45ab581e2a6e4562e3dd4413ee72a29add5b) · [Patch](../vodka/g14.patch) · [Build](../vodka/build.ps1) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140) · [Archive](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140/artifacts/17530221601)
+
+## What changed
+
+- Move to [Vodka v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) for pacing, streaming and shader changes. Let upstream reserve burst space for frame generation, restore near textures after sustained pressure and reclaim decoded buffers through storage workers. At 2x the new budget calculation leaves 384 MiB beyond the ordinary margin. That reduces the target without allocating a dummy buffer. Do not stack the old pressure controller or the old low-RAM callback on top.
+- Adapt [Zalthor's vodka-rdna #441](https://github.com/VGLALALA/vodka-rdna/pull/441) at c020da7. Build 5 put 644 members in one 1,404 MiB heap. On a tight budget, partition 0.9.0's final placed layout into smaller heaps with a 512 MiB goal. Preserve overlapping chains and tier-specific heap types. Cut only where rounding the next start down to the original alignment leaves prior resources intact. Oversized groups stay together. Tiled layouts stay unchanged. This gives Windows smaller units to move under pressure. It does not reduce the live render target data.
+- Adapt the pointer deduplication in [xueyinsama's larp-more-better #518](https://github.com/larp-more-better/larp-more-better/pull/518) at b83e90c. Use the same inline set for ray-tracing snapshot buffers and UAV barriers. At the seventeenth distinct resource promote all keys once to a hash set. Preserve first-seen order, active leases, pending builds and command ordering.
+- Adapt [HabibX34's Vodka #5237](https://github.com/skuza-oss/vodka/pull/5237) at 691d44d. During frame generation retire unused depth and motion-vector pairs after both 10 seconds and 300 frames. Only the pool may own the pair. Use the host retirement queue after unlocking. This is a small saving in these logs.
+- Keep the existing scoped RDNA 2 shader passes, bounded title texture reuse, scratch limits, startup selection and reset protection. Identify separately placed title textures as shared-heap resources for the new residency logic. No new runtime switches.
+
+## Build 5 evidence
+
+The final Build 5 session in each uploaded file used 1080p FSR Performance, XeSS 2x and two levels down. Across all memory samples, including menus, 19.4% and 49.5% respectively reached the DXGI budget. The logs include extended pauses and different scenes. They do not measure comparable gameplay durations.
+
+| UTC minute | Base / displayed FPS | Last VRAM / budget in MiB | Median present wait on hitches |
+| --- | --- | --- | --- |
+| Dec 21 07:24 | 28.3 / 56.6 | 6294 / 7004 | 14.0 ms |
+| Dec 21 08:09 | 14.4 / 28.8 | 7519 / 6999 | 53.1 ms |
+| Dec 22 02:18 | 13.1 / 25.7 | 7482 / 7029 | 48.9 ms |
+| Dec 22 03:03 | 23.2 / 46.2 | 7622 / 7008 | 26.2 ms |
+| Dec 22 04:12 | 18.5 / 37.0 | 7456 / 7010 | 26.8 ms |
+
+The second session recovered while still above budget. Memory pressure is a contributor, and the readings alone cannot establish a leak. In the first session the final RT slabs held 748 MiB with 721 MiB leased. Retiring live resources prematurely risks corruption. The final unused texture cache was zero in both runs. These findings favor preserving the allocator's active ownership rules over larger blanket cache cuts.
+
+Use `py -3 tools/session_windows.py --xess-active "path\to\launcher.log"` from the repository. This selects paired reports with at least 1.9 displayed frames per present. The table uses medians of these rates, not a time-weighted FPS average. The filter can exclude partial generation during stalls. Omit it for the complete timeline. Wait medians cover only logged hitches and memory samples are grouped by end minute.
+
+## Verification
+
+Windows CI passed 14 selected shader tests, 3 storage tests and 82 GPU tests. Four local Python tests passed. Archive SHA-256 `376cca63b0c2f330047e5152889602c9dbf0aa662d29fdc35a971195bbf2bbf6`.
+
+The tests cannot predict AMD driver behavior or validate lighting and texture quality. A separate local reference simulation exercised 12,000 randomized layouts for overlap, alignment and byte accounting. The runtime log's `alias pool:` layout message gives the actual heap count. Check for missing geometry, stale textures and presentation stalls in ordinary play. Keep the previous package intact for recovery.
+
+## Prior versions
+
+## G14 Build 5 on Vodka 0.8.1
+
+[Base source](https://github.com/skuza-oss/vodka/archive/da4549a766325faecbd58d7c0b830b1614d2b44b.zip) · [Patch](https://github.com/CodedHuman/vicecitadel/blob/13853fe9e4bc92b22c4bea43689e1b17356a3f81/vodka/g14.patch) · [Build script](https://github.com/CodedHuman/vicecitadel/blob/13853fe9e4bc92b22c4bea43689e1b17356a3f81/vodka/build.ps1) · [Windows CI](https://github.com/CodedHuman/vicecitadel/actions/runs/50740717770)
 
 ## Why this build
 

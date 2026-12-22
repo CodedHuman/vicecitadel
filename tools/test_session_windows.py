@@ -25,3 +25,16 @@ class SessionTests(unittest.TestCase):
 
     def test_no_stale_data(self):
         self.assertEqual(collect(["2026-12-21T05:59:03Z hitch: present_ms=1", "VODKA-BUILD-ID:last;"]), ("last", {}))
+
+    def test_active_xess_pairs_skip_paused_minutes_and_keep_matching_memory(self):
+        stamp = "2026-12-21T05:59:03Z "
+        _, windows = collect([
+            "2026-12-21T05:58:00Z XeSS frame generation: 30 presents a second, 30 pictures shown",
+            stamp + "host: 30 fps, x 50 draws/frame",
+            stamp + "card memory summary card_mb=7012 budget_mb=7010",
+            stamp + "XeSS frame generation: 0 presents a second, 0 pictures shown",
+            stamp + "XeSS frame generation: 30 presents a second, 30 pictures shown",
+            stamp + "XeSS frame generation: 14 presents a second, 27.9 pictures shown",
+        ], xess_active=True)
+        self.assertEqual(list(windows), ["2026-12-21 05:59"])
+        self.assertEqual(summarize(next(iter(windows.values())))[:3], ["14.0", "27.9", "7012/7010"])
