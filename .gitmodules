@@ -1,0 +1,3 @@
+[submodule "upstream/minivi"]
+	path = upstream/minivi
+	url = https://github.com/Androtim/MiniVI.git
