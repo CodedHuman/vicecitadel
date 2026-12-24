@@ -26,6 +26,14 @@ foreach ($k in $keys) { $previous[$k] = [Environment]::GetEnvironmentVariable($k
 try {
     if ((git rev-parse HEAD) -ne $pin) { throw 'Wrong Vodka checkout' }
     if (!(git status --porcelain --untracked-files=no)) {
+        & git apply --check $patch
+        if ($LASTEXITCODE -ne 0) {
+            git grep -n -E 'fn (copy_slot|take_old|input_copies|trim_live_slab|trim_live_tables|scan_due|host_texture|xess_swap_chain|optimize_probe|tight_budget|gi_local_masks|lane_mask_op)|struct InputCopies|COPY_SLOTS|COPY_IDLE|seen_bufs|crate::detile_gpu::trim_idle|Arc::strong_count\(copies|Pool::Textures, &heap|LARP_ALIAS_HEAP|split_independent|place_shared_values|fn .*activat[e_].*ray|fn .*input_copy_pool|pub.*fn .*rdna2|fn .*joined_desc|fn .*skip_empty|fn .*join_edges|fn .*ray.*dedup' -- crates/larp-gpu/src crates/larp-shader/src
+            git apply --reject --verbose $patch 2>&1 | ForEach-Object { Write-Host $_ }
+            git restore --worktree .
+            git clean -fd -- crates/
+            throw 'Patch needs refresh'
+        }
         Invoke-Checked git @('apply','--verbose','--index','--whitespace=error',$patch)
     }
     Invoke-Checked git @('apply','--reverse','--check','--index',$patch)
