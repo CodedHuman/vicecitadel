@@ -408,7 +408,7 @@ index d445e14..0c486c1 100644
      fn scratch_pool_trims_idle_arenas_and_respects_vram_pressure() {
          use crate::cardmem::Figures;
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index 386ace9..7c4e1f0 100644
+index 386ace9..d4dea16 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
 @@ -580,6 +580,8 @@ struct InputCopies {
@@ -420,17 +420,38 @@ index 386ace9..7c4e1f0 100644
  }
  
  /// A frame's inputs, from its dispatch to its present.
-@@ -606,6 +608,9 @@ struct Inputs {
+@@ -606,6 +608,30 @@ struct Inputs {
  /// A slot with no references outside the pool is safe to write again.
  /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
  const COPY_SLOTS: usize = 12;
 +/// A pair no frame took for this long and this many frames is let go.
 +const COPY_IDLE_MS: u64 = 10_000;
 +const COPY_IDLE_FRAMES: u64 = 300;
++
++fn scan_idle_inputs(count: usize, frame: u64) -> bool {
++    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
++    if count <= 1 { return false; }
++    let last = LAST.load(Relaxed);
++    if !scan_due(last, frame) { return false; }
++    LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_ok()
++}
++
++fn scan_due(last: u64, frame: u64) -> bool {
++    frame < last || frame - last >= 30
++}
++
++#[test]
++fn vicecitadel_input_sweep_handles_pauses_and_resets() {
++    assert!(scan_due(u64::MAX, 0));
++    assert!(!scan_due(700, 700));
++    assert!(!scan_due(700, 729));
++    assert!(scan_due(700, 730));
++    assert!(scan_due(700, 1));
++}
  static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
  
  #[derive(Debug, PartialEq, Eq)]
-@@ -628,6 +633,12 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot>
+@@ -628,6 +654,12 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot>
      idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
  }
  
@@ -443,7 +464,7 @@ index 386ace9..7c4e1f0 100644
  /// Inputs by title list until submission, or `None` if the upscale or
  /// the input copy failed.
  static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
-@@ -707,7 +718,10 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
+@@ -707,7 +739,10 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
      let mut made: Option<ID3D12Resource> = None;
      // SAFETY: plain creation of a texture.
      match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
@@ -455,7 +476,7 @@ index 386ace9..7c4e1f0 100644
          Err(e) => {
              static SAID: AtomicBool = AtomicBool::new(false);
              if !SAID.swap(true, Relaxed) {
-@@ -744,7 +758,17 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
+@@ -744,7 +779,22 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
      // Arm before allocation, including reuse and failed or stale recordings.
      TRIM.store(true, Release);
      let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
@@ -463,6 +484,11 @@ index 386ace9..7c4e1f0 100644
 +        CopySlot::Reuse(index) => {
 +            let copies = pool[index].clone();
 +            crate::host::note_used(&copies.used);
++            // The pool lock serializes reuse. Amortize the extra strong
++            // count and clock reads. Check age again before retirement.
++            if !scan_idle_inputs(pool.len(), crate::frame::current()) {
++                return Some(copies);
++            }
 +            let old = take_old(&mut pool, |c| {
 +                crate::host::long_ago(c.used.load(Relaxed), COPY_IDLE_MS, COPY_IDLE_FRAMES)
 +            });
@@ -474,7 +500,7 @@ index 386ace9..7c4e1f0 100644
          CopySlot::Replace(index) => Some(index),
          CopySlot::New => None,
      };
-@@ -752,7 +776,9 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
+@@ -752,7 +802,9 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
          depth: texture(&made_for[0], INPUT_REST)?,
          vectors: texture(&made_for[1], INPUT_REST)?,
          made_for,
@@ -484,7 +510,7 @@ index 386ace9..7c4e1f0 100644
      COPIES_MADE.fetch_add(1, Relaxed);
      tracing::debug!(
          depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
-@@ -3126,7 +3152,7 @@ mod tests {
+@@ -3126,7 +3178,7 @@ mod tests {
          assert!(!retain_when_off(None));
      }
  
@@ -493,7 +519,7 @@ index 386ace9..7c4e1f0 100644
  
      #[test]
      fn resize_requires_both_owners_before_any_commit() {
-@@ -3709,6 +3735,33 @@ mod tests {
+@@ -3709,6 +3761,33 @@ mod tests {
          assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
      }
  
