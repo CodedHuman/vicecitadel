@@ -26,11 +26,6 @@ foreach ($k in $keys) { $previous[$k] = [Environment]::GetEnvironmentVariable($k
 try {
     if ((git rev-parse HEAD) -ne $pin) { throw 'Wrong Vodka checkout' }
     if (!(git status --porcelain --untracked-files=no)) {
-        & git apply --check $patch
-        if ($LASTEXITCODE -ne 0) {
-            git grep -n -C 4 -E 'const COPY_SLOTS:|use super::\{Arc, AtomicBool, COPY_SLOTS|crate::detile_gpu::trim_idle|Pool::Textures, &heap|fn host_texture\(|let committed = !pooled|fn (split_independent|pack_placed|heap_dimensions)|pub.fn .*long_ago|fn title_texture|fn held_texture|fn .*trim_input|fn .*trim.*cop|fn .*copy.*trim|fn .*test.*profile|simulated.facts.join_edges' -- crates/larp-gpu/src/dlssfg.rs crates/larp-gpu/src/heaps.rs crates/larp-gpu/src/resource.rs crates/larp-gpu/src/poolheap.rs crates/larp-gpu/src/vendor.rs
-            throw 'Patch needs refresh'
-        }
         Invoke-Checked git @('apply','--verbose','--index','--whitespace=error',$patch)
     }
     Invoke-Checked git @('apply','--reverse','--check','--index',$patch)
