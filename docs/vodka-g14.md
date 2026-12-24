@@ -1,6 +1,26 @@
-# G14 Build 6 on Vodka 0.9.0
+# G14 Build 7 on Vodka 0.9.2
 
-[Base](https://github.com/skuza-oss/vodka/tree/e71f45ab581e2a6e4562e3dd4413ee72a29add5b) · [Patch](../vodka/g14.patch) · [Build](../vodka/build.ps1) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140) · [Archive](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140/artifacts/17530221601)
+[Source](https://git.gtahub.st/skuza/vodka/src/commit/330ec3044bb28214297d22537148ecd81efd78fd) · [Patch](../vodka/g14.patch) · [Windows build](../vodka/build.ps1) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51524646689)
+
+## Update and compatibility
+
+The [official 0.9.2 release](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.2) moved distribution and launcher updates to GTA Hub. The script fetches the release tag and verifies its full commit ID before patching. The build ID now includes the upstream revision and patch digest. A matching launcher version alone does not identify a custom core.
+
+[0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) brought road and shadow replacements, streaming changes, low memory recovery, cleanup of expired render-target views and native RX 6000 lighting and shared computation optimizations. Build 7 uses upstream shader translation throughout, including its own descriptor and branch policies. This retires the previous custom translator fingerprint. The stock 0.9.1 to 0.9.2 cache guarantee does not cover Build 6. Keep the cache and allow a preparation pass.
+
+## G14 decisions
+
+- Retain bounded read-only texture placement and separate accounting, alias heap partitioning, reset protection, selective pipeline replay, RT slab trimming, and reduced scratch reservations. Let 0.9.2 own committed render-target priority and its new resource map for ray-tracing snapshots.
+- Check idle frame-generation input pairs at most once every 30 frames during reuse. Skip a single-entry pool. The age checks still require both 300 frames and ten seconds. Only unheld pairs leave the pool, through the existing GPU retirement path. This reduces repeated CPU checks and may delay release until a later reuse. Frame generation uses its own pacing. The new upstream limiter alone cannot guarantee steadier XeSS output.
+- Keep the established FSR and XeSS path. [RDNA 1.5.0-pre.3](https://git.gtahub.st/VGLALALA/vodka-rdna/releases/tag/v1.5.0-pre.3) includes experimental MVFG and raw reflections. The latter requires RTX hardware. [Larp-more-better #622](https://git.gtahub.st/github/larp-more-better--larp-more-better/pulls/622) targets premature cache eviction below target. The latest Build 5 logs show substantial time above budget, so this build retains pressure-based eviction without introducing a minimum cache size.
+
+## Verification
+
+Windows CI passed 21 shader, 3 storage and 82 GPU tests. The compiler flagged one unused for_texture_flags helper after upstream took over committed target priority. Four local log-tool tests also passed. GitHub reported SHA-256 `99cddf46c470343c70321780401d49d963fcac362e23758ebe48bdfb80906df6` for the archive. No RX 6700S hardware run was available. Check for stale textures, lighting changes and sustained frame times in ordinary play. Use the saved Build 6 folder if needed. Earlier installation and patch notes below apply only to their named builds.
+
+## G14 Build 6 on Vodka 0.9.0
+
+[Base](https://github.com/skuza-oss/vodka/tree/e71f45ab581e2a6e4562e3dd4413ee72a29add5b) · [Patch](https://github.com/CodedHuman/vicecitadel/blob/afe36d514798c742502572d0c5baa11b7a6d792b/vodka/g14.patch) · [Build](https://github.com/CodedHuman/vicecitadel/blob/afe36d514798c742502572d0c5baa11b7a6d792b/vodka/build.ps1) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140) · [Archive](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140/artifacts/17530221601)
 
 ## What changed
 
