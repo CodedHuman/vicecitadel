@@ -38,3 +38,21 @@ class SessionTests(unittest.TestCase):
         ], xess_active=True)
         self.assertEqual(list(windows), ["2026-12-21 05:59"])
         self.assertEqual(summarize(next(iter(windows.values())))[:3], ["14.0", "27.9", "7012/7010"])
+
+    def test_usage_and_budget_changes_are_independent(self):
+        from session_windows import changes
+
+        rows = {}
+        for i in range(6):
+            self.assertIsNone(changes(rows))
+            rows[str(i)] = {
+                "base": [27 if i < 3 else 18],
+                "memory": [{"card_mb": 6000 if i < 3 else 6400,
+                            "budget_mb": 6900 if i < 3 else 6500}],
+            }
+        rows["0"]["memory"] *= 100
+        rows["1"]["memory"] = [{"card_mb": 9999, "budget_mb": 6900}]
+        rows["6"] = {"memory": [{"card_mb": 10, "budget_mb": 6000}]}
+        rows["7"] = {"base": [5]}
+        self.assertIn("base -9.0 FPS, VRAM +400 MiB, budget -400 MiB, headroom -800 MiB",
+                      changes(rows))

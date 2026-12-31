@@ -63,6 +63,27 @@ def summarize(w):
             *(center(d[k] for d in hitches if k in d) for k in WAITS)]
 
 
+def changes(windows):
+    """Compare disjoint groups of three minutes with both FPS and budget readings."""
+    samples = []
+    for stamp, w in sorted(windows.items()):
+        mem = [m for m in w.get("memory", []) if m["budget_mb"] > 0]
+        if mem and w.get("base"):
+            used = median(m["card_mb"] for m in mem)
+            budget = median(m["budget_mb"] for m in mem)
+            samples.append((stamp, median(w["base"]), used, budget, budget - used))
+    if len(samples) < 6:
+        return None
+    early, late = samples[:3], samples[-3:]
+    fps, used, budget, room = (
+        median(r[i] for r in late) - median(r[i] for r in early)
+        for i in range(1, 5)
+    )
+    return (f"First vs last three matched minutes ({early[0][0]} to {late[-1][0]} UTC), "
+            f"change in medians: base {fps:+.1f} FPS, VRAM {used:+.0f} MiB, "
+            f"budget {budget:+.0f} MiB, headroom {room:+.0f} MiB.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=argparse.FileType("r", encoding="utf-8", errors="replace"))
@@ -81,3 +102,5 @@ if __name__ == "__main__":
     print("UTC               Base   XeSS   VRAM/budget  At limit    Slack  Hitches  Present      GPU      PSO")
     for stamp, window in windows.items():
         print(stamp, " ".join(v.rjust(width) for v, width in zip(summarize(window), (5,6,13,9,8,8,8,8,8))))
+    if delta := changes(windows):
+        print(delta)
