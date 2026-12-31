@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([switch]$Test)
 $ErrorActionPreference = 'Stop'
-$pin = '330ec3044bb28214297d22537148ecd81efd78fd'
+$pin = 'c978c8851fe659db5a63454476f54d959ac47920'
 $patch = Join-Path $PSScriptRoot 'g14.patch'
 $root = Join-Path (Split-Path $PSScriptRoot) 'target'
 $hash = $pin.Substring(0,7) + '-' + (Get-FileHash $patch).Hash.Substring(0,12).ToLowerInvariant()
@@ -15,7 +15,7 @@ function Invoke-Checked([string]$program, [string[]]$arguments) {
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 if (!(Test-Path $source)) {
     Invoke-Checked git @('init','--quiet',$source)
-    Invoke-Checked git @('-C',$source,'-c','core.autocrlf=false','fetch','--depth=1','https://git.gtahub.st/skuza/vodka.git','refs/tags/v0.9.2')
+    Invoke-Checked git @('-C',$source,'-c','core.autocrlf=false','fetch','--depth=1','https://git.gtahub.st/ClemEsBot1/vodka-continued.git','refs/tags/vodka-continued-1.1.5')
     Invoke-Checked git @('-C',$source,'-c','core.autocrlf=false','checkout','--detach','FETCH_HEAD')
 }
 Invoke-Checked git @('-C',$source,'config','core.autocrlf','false')
@@ -26,6 +26,15 @@ foreach ($k in $keys) { $previous[$k] = [Environment]::GetEnvironmentVariable($k
 try {
     if ((git rev-parse HEAD) -ne $pin) { throw 'Wrong Vodka checkout' }
     if (!(git status --porcelain --untracked-files=no)) {
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            git ls-files '*larp/Cargo.toml' '*larp-gpu/src/cardmem.rs' '*CREDITS.txt' '*d3d12ma/LICENSE*'
+            git grep -n 'name =' -- 'apps/larp/Cargo.toml' 'crates/larp/Cargo.toml'
+            git apply --check $patch
+            if ($LASTEXITCODE -ne 0) {
+                git apply --reject --verbose $patch
+                throw 'Refresh the rejected patch hunks before compiling'
+            }
+        }
         Invoke-Checked git @('apply','--verbose','--index','--whitespace=error',$patch)
     }
     Invoke-Checked git @('apply','--reverse','--check','--index',$patch)
@@ -66,7 +75,7 @@ try {
     Copy-Item 'crates/larp-gpu/d3d12ma/NOTICES.txt' "$licenses/D3D12MA-NOTICES.txt"
     Copy-Item 'crates/larp-ultrawide/CREDITS.txt' "$licenses/VI-Ultrawide-CREDITS.txt"
     Get-ChildItem -File -Filter 'LICENSE*' | Copy-Item -Destination $outDir
-    "ViceCitadel $env:VODKA_BUILD_ID based on https://git.gtahub.st/skuza/vodka/src/commit/$pin" | Set-Content "$outDir/BUILD.txt"
+    "ViceCitadel $env:VODKA_BUILD_ID based on https://git.gtahub.st/ClemEsBot1/vodka-continued/src/commit/$pin" | Set-Content "$outDir/BUILD.txt"
     Write-Host "Built $outDir"
 } finally {
     foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k,$previous[$k]) }
