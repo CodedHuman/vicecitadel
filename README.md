@@ -1,18 +1,16 @@
 # ViceCitadel
 
-## Vodka for the 2022 Zephyrus G14
+## G14 Build 8 · Vodka Continued 1.1.5 Legacy
 
-**Build 7** targets the Radeon RX 6700S with 8 GB VRAM and 16 GB system RAM. Supply your own authorized title files.
+For Windows on the 2022 Zephyrus G14 with RX 6700S, 8 GB VRAM and 16 GB RAM. Supply your own authorized title files. This is a custom Legacy core. Native bypasses the G14 GPU changes.
 
-1. Keep the [Build 6 package](https://github.com/CodedHuman/vicecitadel/actions/runs/51011979140/artifacts/17530221601) and configuration available. Update the launcher and Windows runtime files to [Vodka 0.9.2](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.2).
-2. Extract the [Build 7 archive](https://github.com/CodedHuman/vicecitadel/actions/runs/51524646689/artifacts/17744368880) separately. Place its `vodka.exe` beside the stock executable as `vicecitadel-g14-v7.exe`. Use the matching 0.9.2 shader-replace folder. Remove any override pointing at older shader files.
-3. Select the custom executable under **VODKA core** before preparing shaders. Choose **Keep selected core** if prompted. Leave Data and Cache paths unchanged. Coming from Build 6, allow time for shader and pipeline preparation.
-4. Verify `330ec30-62398cb0fd1f` in the launch log. No new environment variables are needed. Keep your working settings. If startup fails on AMD, try FSR with frame generation off as recommended upstream.
-5. Use `py -3 inspect_log.py "path\to\launcher.log"` in the archive for a memory summary. From the repository use `py -3 tools/session_windows.py --xess-active "path\to\launcher.log"` for paired XeSS rates.
+1. Close both programs. Keep a working copy of [Build 7](https://github.com/CodedHuman/vicecitadel/actions/runs/51524646689/artifacts/17744368880), its folder, saves and `launcher-config.json`. Check Settings → Launcher → Folders and look beside the launcher or in `%APPDATA%\app.skuza.vodka`. A copy of the program folder can still share saves and settings.
+2. Extract [Continued 1.1.5](https://git.gtahub.st/ClemEsBot1/vodka-continued/releases/tag/vodka-continued-1.1.5) (`vodka-continued-win64.zip`, checked against SHA256SUMS.txt) over a copy of the working installation. Keep its runtime libraries and license files. Open `vodka-continued-launcher.exe`. Select **Settings → Graphics → Renderer → Legacy**. Close the launcher.
+3. Extract [Build 8](https://github.com/CodedHuman/vicecitadel/actions/runs/52917992565/artifacts/18313965204) separately. Keep a backup of the stock `vodka-continued.exe`. Copy the archive's `vodka.exe` into the new folder **as** `vodka-continued.exe` and use the matching `shader-replace` files. Clear any old custom executable or shader override pointing back to Build 7. Keep Data and Cache and allow preparation if requested. A launcher repair or update can replace this core.
+4. Reopen the Continued launcher. Keep your existing 1080p FSR and XeSS 2× settings initially. Check the log or BUILD.txt for `9772dd0-c978c88-f3dfd224602d`. No new environment variables. If the log shows another build, check the executable selection and renderer before drawing conclusions.
+5. Run `py -3 inspect_log.py "path\to\launcher.log"` from the extracted archive. For the session comparison run `py -3 tools/session_windows.py --xess-active "path\to\launcher.log"` from this repository. Omit the flag when XeSS generation is off.
 
-For a local build, install Git, Rustup, Visual Studio C++ x64 Build Tools and the Windows SDK with DXC. In PowerShell at the repository root run `.\vodka\build.ps1 -Test`. Rustup uses the pinned project's toolchain. Output goes under `target\ViceCitadel-<patch hash>`. The script leaves installed games, saves, runtime files and caches alone.
-
-See [the memory policy and patch design](docs/vodka-g14.md) for upstream contributions and validation limits.
+To build locally run `.\vodka\build.ps1 -Test` from the repository in PowerShell with Git, Rustup, Visual Studio C++ x64 Build Tools, Windows SDK and DXC. Output is under `target\ViceCitadel-*`. See [memory policy, source and tests](docs/vodka-g14.md).
 
 ## Legacy MiniVI runner
 

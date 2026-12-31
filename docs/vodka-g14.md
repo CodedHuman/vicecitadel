@@ -1,6 +1,27 @@
+# G14 Build 8 on Vodka Continued 1.1.5
+
+[Source](https://git.gtahub.st/ClemEsBot1/vodka-continued/src/commit/c978c8851fe659db5a63454476f54d959ac47920) · [G14 patch](../vodka/g14.patch) · [Windows build](../vodka/build.ps1) · [Tests](https://github.com/CodedHuman/vicecitadel/actions/runs/52917992565)
+
+## Why Legacy
+
+[PortWatch](https://portwatch-vi.xyz/) on December 31 showed Continued, Suspect and Mandy at 97.2% in the Series X table. PengVIn listed Linux. The Series S table had no Continued result. None of those figures measures sustained performance on the RX 6700S. [Suspect](https://github.com/DKSus17/Suspect/releases) fixed an unbounded texture queue and [larp-more-better](https://github.com/larp-more-better/larp-more-better/releases) offers a low-spec preset. Continued has a documented 0.9.x migration, smaller memory blocks and corrected texture trimming. Its [release notes](https://git.gtahub.st/ClemEsBot1/vodka-continued/releases) report roughly 0.4–0.5 GB extra for Native and warn about water, glass and vehicle shadows. The 1.1.5 Native reflection fixes do not apply to this Legacy build.
+
+## Memory decisions
+
+- Apply [WildBarrel's open PR 1083](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/1083) at `9772dd05ffe06e9f8d0b27c6fce45f849c30483a` to the two Legacy texture release files. Notify the registry before owned memory goes back to the title heap. Only the matching address should lose its host texture. The author reproduced growth with snow tracks on 0.9.2. Its contribution to ordinary G14 play is unknown.
+- Use Continued's allocator, texture retention and frame generation input pool. Retire Build 7's separate title allocator, release burst heuristic and custom pair sweep. This also retires the separate title heap slack metric. A dash in that column is expected.
+- Keep G14 alias splitting, residency priorities, startup replay after 1,024 drawn keys, shorter RAM idle times and deferred F10 resets. With an effective budget up to 8 GiB, restrict detile buffers at 80% and 88%, skip prewarming at 93% and drop idle reserve at 97%. These thresholds leave room for spikes and can increase first-use work. Keep the RT snapshot allocation floor between 512 KiB and 2 MiB according to pressure, always covering the entire snapshot.
+- Compare the first and last three minutes containing both FPS and memory samples. The tool reports medians per minute, then changes across the two groups. A falling Windows budget can reduce headroom even when usage stays flat. Scene changes, menus and partial XeSS reporting can bias the comparison. Look for repeated degradation on a long drive, texture gaps and lighting regressions. No laptop benchmark was available.
+
+## Verification
+
+Windows CI passed 106 selected tests (6 mip, 1 owned texture registry, 21 shader, 3 storage, 75 GPU). Five local log tests passed. The build omitted optional FSR 3.1 frame generation fixes because the FidelityFX SDK 2.4.0 sources were absent. Use XeSS generation with FSR upscaling. Two unused priority helpers also produced warnings. GitHub archive SHA-256 is `c85f2c2d6cfcc50762a33f5903493910dbbac3df3eec7ea39463dd49bfe757b5`.
+
+## Historical releases
+
 # G14 Build 7 on Vodka 0.9.2
 
-[Source](https://git.gtahub.st/skuza/vodka/src/commit/330ec3044bb28214297d22537148ecd81efd78fd) · [Patch](../vodka/g14.patch) · [Windows build](../vodka/build.ps1) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51524646689)
+[Source](https://git.gtahub.st/skuza/vodka/src/commit/330ec3044bb28214297d22537148ecd81efd78fd) · [Build 7 files](https://github.com/CodedHuman/vicecitadel/tree/1a66ee77e3d38f54e4e8474d6b2b552accf88528/vodka) · [CI](https://github.com/CodedHuman/vicecitadel/actions/runs/51524646689)
 
 ## Update and compatibility
 
