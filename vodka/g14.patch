@@ -1,0 +1,1041 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index c71654f..e92b9b3 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -943,7 +943,15 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+ /// Whether Ray Reconstruction or frame generation is on, so takes card
+ /// memory of its own ([`placement_cap`]).
+ fn upscaler_on() -> bool {
+-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
++    crate::rr::ready() || crate::dlssfg::generated_each() > 0 || xess_swap_chain()
++}
++
++pub fn g14_tight_budget() -> bool {
++    tight_budget()
++}
++
++pub fn xess_swap_chain() -> bool {
++    crate::xefg::presents()
+ }
+ 
+ /// Start checking for stranded texture memory once sampled use passes the
+diff --git a/crates/larp-gpu/src/detile_gpu.rs b/crates/larp-gpu/src/detile_gpu.rs
+index d445e14..0c486c1 100644
+--- a/crates/larp-gpu/src/detile_gpu.rs
++++ b/crates/larp-gpu/src/detile_gpu.rs
+@@ -99,8 +99,21 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
+ 
+ fn current_arena_limit() -> usize {
+     let tight = crate::cardmem::tight_budget();
+-    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+-    arena_limit_for(tight, figures)
++    arena_limit(tight, crate::cardmem::figures())
++}
++
++fn arena_limit(tight: bool, card: Option<crate::cardmem::Figures>) -> usize {
++    let figures = card.map(|f| (f, crate::cardmem::compaction_threshold(f)));
++    let limit = arena_limit_for(tight, figures);
++    card.map_or(limit, |f| crate::vram8::tier(f.used, f.budget).limit(limit))
++}
++
++fn skip_prewarm(f: crate::cardmem::Figures) -> bool {
++    f.over_budget() || crate::vram8::tier(f.used, f.budget) >= crate::vram8::Tier::NoPrewarm
++}
++
++fn skip_reserve(f: crate::cardmem::Figures) -> bool {
++    f.over_budget() || crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::NoWarmReserve
+ }
+ 
+ fn output_buffer(
+@@ -200,9 +213,8 @@ fn output_buffer_in<T: Clone>(
+ /// when VRAM is over budget). Called periodically off the hot streaming path.
+ pub(crate) fn trim_idle() {
+     let figures = crate::cardmem::figures();
+-    let over_budget = figures.is_some_and(|f| f.over_budget());
+-    let limit = current_arena_limit();
+-    let keep = if over_budget { 0 } else { 1 };
++    let limit = arena_limit(crate::cardmem::tight_budget(), figures);
++    let keep = if figures.is_some_and(skip_reserve) { 0 } else { 1 };
+     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
+     drop(dropped);
+ }
+@@ -304,7 +316,7 @@ fn make_scratch(size: u64) -> Option<ID3D12Resource> {
+ /// Call after gameplay host initialization. A full-size reservation cannot
+ /// consume space in an active arena. Dropping it leaves the whole arena idle.
+ pub(crate) fn prewarm() {
+-    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
++    if !enabled() || crate::cardmem::figures().is_some_and(skip_prewarm) || pass().is_none() {
+         return;
+     }
+     drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
+@@ -826,6 +838,29 @@ mod tests {
+         assert!(!Arc::ptr_eq(&frame2.2, &reused.2));
+     }
+ 
++    #[test]
++    fn effective_budget_controls_detile_growth_prewarm_and_idle_reserve() {
++        let card = |percent: u64| crate::cardmem::Figures {
++            system: 12_u64 << 30,
++            budget: 7000_u64 << 20,
++            used: (70_u64 << 20) * percent,
++        };
++        crate::vram8::with_mode(false, || {
++            assert_eq!(arena_limit(false, Some(card(90_u64))), 4);
++            assert!(!skip_prewarm(card(97)));
++            assert!(!skip_reserve(card(97)));
++        });
++        crate::vram8::with_mode(true, || {
++            assert_eq!(arena_limit(false, Some(card(80))), 2);
++            assert_eq!(arena_limit(true, Some(card(88))), 1);
++            assert!(!skip_prewarm(card(92)));
++            assert!(skip_prewarm(card(93)));
++            assert!(!skip_reserve(card(96)));
++            assert!(skip_reserve(card(97)));
++            assert_eq!(arena_limit(false, None), SCRATCH_ARENAS_MAX);
++        });
++    }
++
+     #[test]
+     fn scratch_pool_trims_idle_arenas_and_respects_vram_pressure() {
+         use crate::cardmem::Figures;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 386ace9..d4dea16 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -707,7 +739,10 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
+     let mut made: Option<ID3D12Resource> = None;
+     // SAFETY: plain creation of a texture.
+     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
+-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
++        Ok(()) => made.inspect(|t| {
++            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
++            crate::residency_priority::set_resource(&host.device, t, crate::residency_priority::Priority::Critical);
++        }),
+         Err(e) => {
+             static SAID: AtomicBool = AtomicBool::new(false);
+             if !SAID.swap(true, Relaxed) {
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 74b5481..79431cd 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -481,5 +481,6 @@
+     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
+     CARD_SHORT.store(card_short(video), Ordering::Relaxed);
+     crate::detile_gpu::trim_idle();
++    crate::rt::trim_live_slab();
+     let pressure = limit < UPLOAD_LIMIT;
+     if pressure || crate::perf_flags::upload_heap_retain() {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6ee77af..bba2ab8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2228,20 +2228,44 @@ mod host_ram_tests {
+ /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
+ /// shadows), scaled down
+ /// when free physical RAM is low. Never returns less than 2,000 ms.
++/// With the memory saver on (`crate::memory_saver`: 24 GiB of RAM or less)
++/// the normal and moderate timeouts are shorter.
+ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
++    ram_idle_ms_for(avail_phys, crate::memory_saver::enabled())
++}
++
++fn ram_idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
+     const GIB: u64 = 1024 * 1024 * 1024;
+-    const NORMAL_MS: u64 = 10_000;
+-    const MODERATE_MS: u64 = 5_000;
++    let (normal_ms, moderate_ms) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
+     const HIGH_MS: u64 = 2_000;
+     let Some(avail) = avail_phys else {
+-        return NORMAL_MS;
++        return normal_ms;
+     };
+     if avail < 2 * GIB {
+         HIGH_MS
+     } else if avail < 4 * GIB {
+-        MODERATE_MS
++        moderate_ms
+     } else {
+-        NORMAL_MS
++        normal_ms
++    }
++}
++
++#[cfg(test)]
++mod ram_idle_tests {
++    use super::ram_idle_ms_for;
++
++    const GIB: u64 = 1 << 30;
++
++    #[test]
++    fn the_memory_saver_shortens_the_normal_and_moderate_timeouts() {
++        assert_eq!(ram_idle_ms_for(Some(8 * GIB), false), 10_000);
++        assert_eq!(ram_idle_ms_for(Some(3 * GIB), false), 5_000);
++        assert_eq!(ram_idle_ms_for(Some(GIB), false), 2_000);
++        assert_eq!(ram_idle_ms_for(None, false), 10_000);
++        assert_eq!(ram_idle_ms_for(Some(8 * GIB), true), 5_000);
++        assert_eq!(ram_idle_ms_for(Some(3 * GIB), true), 3_000);
++        assert_eq!(ram_idle_ms_for(Some(GIB), true), 2_000);
++        assert_eq!(ram_idle_ms_for(None, true), 5_000);
+     }
+ }
+ 
+@@ -21349,6 +21373,7 @@ impl Host {
+         match made {
+             Ok(()) => buffer.inspect(|b| {
+                 crate::hostmem::committed(pool, &heap, b);
++                crate::residency_priority::set_resource(&self.device, b, crate::residency_priority::Priority::Low);
+                 note_buffer("read-back", b, size);
+             }),
+             Err(e) => {
+@@ -21421,6 +21446,11 @@ impl Host {
+             Ok(()) => Some((
+                 buffer.inspect(|b| {
+                     crate::hostmem::committed(pool, &heap, b);
++                    crate::residency_priority::set_resource(
++                        &self.device,
++                        b,
++                        crate::residency_priority::Priority::Low,
++                    );
+                     note_buffer("upload", b, size);
+                 })?,
+                 data.cast(),
+@@ -23467,6 +23497,11 @@ impl Host {
+             Ok(()) => Some((
+                 buffer.inspect(|b| {
+                     crate::hostmem::committed(pool, &heap, b);
++                    crate::residency_priority::set_resource(
++                        &self.device,
++                        b,
++                        crate::residency_priority::Priority::Low,
++                    );
+                     note_buffer("shared", b, size);
+                 })?,
+                 data.cast(),
+@@ -23574,6 +23609,11 @@ impl Host {
+             Ok(()) => Some((
+                 buffer.inspect(|b| {
+                     crate::hostmem::committed(pool, &heap, b);
++                    crate::residency_priority::set_resource(
++                        &self.device,
++                        b,
++                        crate::residency_priority::Priority::Elevated,
++                    );
+                     note_buffer("mapped in the card's memory", b, size);
+                 })?,
+                 data.cast(),
+@@ -23626,6 +23666,11 @@ impl Host {
+         match made {
+             Ok(()) => buffer.inspect(|b| {
+                 crate::hostmem::committed(pool, &heap, b);
++                crate::residency_priority::set_resource(
++                    &self.device,
++                    b,
++                    crate::residency_priority::Priority::Elevated,
++                );
+                 note_buffer("unordered access", b, size);
+             }),
+             Err(e) => {
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fcf02d3..8d3164f 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -30,6 +30,9 @@ pub mod nvprofile;
+ mod pix;
+ mod made;
+ mod heaps;
++mod vram8;
++mod memory_saver;
++mod residency_priority;
+ mod refill;
+ mod sparse;
+ pub mod cardmem;
+diff --git a/crates/larp-gpu/src/memory_saver.rs b/crates/larp-gpu/src/memory_saver.rs
+new file mode 100644
+index 0000000..de15120
+--- /dev/null
++++ b/crates/larp-gpu/src/memory_saver.rs
+@@ -0,0 +1,39 @@
++//! How quickly idle CPU-side graphics allocations are returned (ported from
++//! the jaxe fork of this layer, GPL-3.0-or-later).
++//!
++use std::sync::OnceLock;
++
++/// Installed RAM at which the saver is on by itself, in KiB.
++const LIMIT_KIB: u64 = 24 * 1024 * 1024;
++
++/// The saver's rule by installed RAM in KiB (0: unknown, off).
++fn saver_for_installed_kib(kib: u64) -> bool {
++    (1..=LIMIT_KIB).contains(&kib)
++}
++
++fn automatic() -> bool {
++    use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
++    let mut kib = 0;
++    // SAFETY: the call writes one u64 to the local.
++    let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) };
++    saver_for_installed_kib(if ok != 0 { kib } else { 0 })
++}
++
++pub(crate) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(automatic)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::saver_for_installed_kib;
++
++    #[test]
++    fn the_saver_is_on_through_24_gib_installed() {
++        for (gib, on) in [(0, false), (16, true), (24, true), (32, false), (64, false)] {
++            assert_eq!(saver_for_installed_kib(gib * 1024 * 1024), on, "{gib} GiB");
++        }
++        assert!(saver_for_installed_kib(24 * 1024 * 1024 - 1));
++        assert!(!saver_for_installed_kib(24 * 1024 * 1024 + 1));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 8135a5e..e6ee965 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1795,11 +1795,30 @@ fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -
+ pub(super) fn lazy_pipelines() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        std::env::var("LARP_LAZY_PIPELINES")
+-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
++        if let Ok(raw) = std::env::var("LARP_LAZY_PIPELINES") {
++            return matches!(raw.trim(), "1" | "on" | "true");
++        }
++        let count = prior_draws().len();
++        let selective = use_draw_history(count, preload_no_depth_mode());
++        tracing::info!(count, selective, "ViceCitadel G14: pipeline replay plan");
++        selective
+     })
+ }
+ 
++// A small history can be just a menu or a failed first boot. Keep the full
++// warm-up then. On established caches reuse the upstream exact replay and
++// bounded prediction paths without changing shader identities.
++fn use_draw_history(count: usize, mode: PreloadNoDepthMode) -> bool {
++    count >= 1024 && mode == PreloadNoDepthMode::Auto
++}
++
++#[test]
++fn vicecitadel_replay_needs_an_established_history() {
++    assert!(!use_draw_history(1023, PreloadNoDepthMode::Auto));
++    assert!(use_draw_history(1024, PreloadNoDepthMode::Auto));
++    assert!(!use_draw_history(5000, PreloadNoDepthMode::Off));
++}
++
+ /// Share one snapshot with the list reader. A title creation can win the
+ /// race with listed() and put a pipeline on the workers' queue first.
+ /// Mark it *before* either path can warm and discard a previously used PSO.
+@@ -1871,7 +1890,8 @@ struct Predictions {
+ fn predictions() -> Predictions {
+     static PLAN: OnceLock<Predictions> = OnceLock::new();
+     *PLAN.get_or_init(|| {
+-        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
++        let auto = lazy_pipelines() && use_draw_history(prior_draws().len(), preload_no_depth_mode());
++        let enabled = |name: &str| std::env::var_os(name).map_or(auto, |v| v == "1");
+         let cuts = enabled("LARP_CUT_PSO_PRELOAD");
+         let siblings = enabled("LARP_WARM_SIBLINGS");
+         if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
+@@ -1891,7 +1911,10 @@ static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+ 
+ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
+     memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
+-        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
++        && card.is_some_and(|f| {
++            f.target().saturating_sub(f.used) >= f.reserve()
++                && crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::Normal
++        })
+ }
+ 
+ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+@@ -1941,7 +1964,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+         // Listing can finish jobs before the progress thread even starts.
+         let baseline = ProgressCounts::sample();
+         let replay_drawn = lazy
+-            && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
++            && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_none_or(|v| v == "1")
+             && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
+             && (!prior_draws().is_empty() || !prior_quads().is_empty());
+         let predict_list = plan.cuts || (plan.siblings && !prior_draws().is_empty());
+@@ -5131,6 +5154,18 @@ mod tests {
+         assert_eq!(p.preload_tier(), TIER_DRAWN);
+     }
+ 
++    #[test]
++    fn predictions_obey_the_effective_eight_gib_limit() {
++        let ram = Some((PRELOAD_UNSEEN_FLOOR_BYTES, PRELOAD_UNSEEN_FLOOR_BYTES));
++        let card = crate::cardmem::Figures { budget: 7000 << 20, system: 12 * GIB, used: 5600 << 20 };
++        crate::vram8::with_mode(false, || assert!(prediction_room(ram, Some(card))));
++        crate::vram8::with_mode(true, || {
++            assert!(!prediction_room(ram, Some(card)));
++            assert!(prediction_room(ram, Some(crate::cardmem::Figures { used: card.used - 1, ..card })));
++            assert!(prediction_room(ram, Some(crate::cardmem::Figures { budget: card.system, ..card })));
++        });
++    }
++
+     #[test]
+     fn predictions_need_both_ram_limits_and_the_cards_streaming_reserve() {
+         let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 339f39a..46a846a 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -1067,6 +1067,17 @@ fn try_layout(
+             return Err(Why::NoHeap);
+         }
+     }
++    // Keep 0.9.0's selected packing and isolation policy. Split only at
++    // independent boundaries, without changing any pair's overlap.
++    let mut offsets = offsets;
++    let mut member_heap: Vec<_> = ones.iter().map(|o| o.heap).collect();
++    let (placed, kinds) = if !tiled && crate::cardmem::tight_budget() {
++        let aligns: Vec<_> = ones.iter().map(|o| o.alignment).collect();
++        split_independent(placed, &aligns, &mut offsets, &mut member_heap, 512 << 20)
++    } else {
++        let kinds = (0..placed.len()).collect();
++        (placed, kinds)
++    };
+     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+     let mut held = 0u64;
+     for (n, there) in placed.iter().enumerate() {
+@@ -1078,7 +1089,7 @@ fn try_layout(
+             SizeInBytes: size,
+             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+             Alignment: alignment,
+-            Flags: flags[n],
++            Flags: flags[kinds[n]],
+         };
+         let mut heap: Option<ID3D12Heap> = None;
+         // SAFETY: plain creation.
+@@ -1137,7 +1148,7 @@ fn try_layout(
+         .iter()
+         .zip(tile_maps)
+         .enumerate()
+-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
++        .map(|(i, (o, tiles))| (o.address, Place { heap: member_heap[i], offset: offsets[i], desc: o.desc, tiles }))
+         .collect();
+     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
+@@ -1268,6 +1279,85 @@ fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec
+ /// A heap's members: (from, to, member).
+ type Heaps = Vec<Vec<(u64, u64, usize)>>;
+ 
++// Inspired by vodka-rdna #441. Keep overlapping intervals together,
++// including transitive overlaps. Cut at multiples of the original heap
++// alignment so the sum of rounded sizes never exceeds the old allocation.
++// A connected group larger than the goal is kept whole.
++fn split_independent(
++    placed: Heaps, aligns: &[u64], offsets: &mut [u64], member_heap: &mut [usize], goal: u64,
++) -> (Heaps, Vec<usize>) {
++    let mut parts = Heaps::new();
++    let mut kinds = Vec::new();
++    for (kind, mut heap) in placed.into_iter().enumerate() {
++        if heap.is_empty() {
++            continue;
++        }
++        let (_, alignment) = heap_dimensions(heap.iter().map(|&(_, end, i)| (end, aligns[i])));
++        heap.sort_unstable();
++        let mut base = 0;
++        let mut top = 0u64;
++        let mut boundaries = Vec::new();
++        for (index, &(from, to, _)) in heap.iter().enumerate() {
++            let boundary = from / alignment * alignment;
++            if index != 0 && top <= boundary {
++                boundaries.push(index);
++            }
++            top = top.max(to);
++        }
++        boundaries.push(heap.len());
++        let mut first = 0;
++        let mut part = Vec::new();
++        for end in boundaries {
++            let group = &heap[first..end];
++            let group_end = group.iter().map(|&(_, to, _)| to).max().unwrap();
++            if !part.is_empty() && group_end - base > goal {
++                parts.push(std::mem::take(&mut part));
++                kinds.push(kind);
++                base = group[0].0 / alignment * alignment;
++            }
++            for &(from, to, i) in group {
++                offsets[i] = from - base;
++                member_heap[i] = parts.len();
++                part.push((from - base, to - base, i));
++            }
++            first = end;
++        }
++        parts.push(part);
++        kinds.push(kind);
++    }
++    (parts, kinds)
++}
++
++#[test]
++fn vicecitadel_split_preserves_overlap_alignment_and_kind() {
++    let m = 1u64 << 20;
++    let mut offsets = [0; 6];
++    let mut ids = [0; 6];
++    let placed = vec![
++        vec![(400*m, 560*m, 1), (0, 440*m, 0), (540*m, 600*m, 2),
++             (600*m, 940*m, 3), (940*m, 1404*m, 4)],
++        vec![], vec![(0, 64*m, 5)],
++    ];
++    let (heaps, kinds) = split_independent(placed, &[4*m; 6], &mut offsets, &mut ids, 512*m);
++    assert_eq!(kinds, [0, 0, 0, 2]);
++    assert_eq!(ids, [0, 0, 0, 1, 2, 3]);
++    assert_eq!(offsets, [0, 400*m, 540*m, 0, 0, 0]);
++    let bytes: u64 = heaps.iter().map(|h| heap_dimensions(h.iter().map(|&(_, end, _)| (end, 4*m))).0).sum();
++    assert_eq!(bytes, 1468*m);
++}
++
++#[test]
++fn vicecitadel_split_keeps_unaligned_seams_and_never_inflates() {
++    let m = 1u64 << 20;
++    let mut offsets = [0; 4];
++    let mut ids = [0; 4];
++    let placed = vec![vec![(0, 511*m, 0), (511*m, 513*m, 1), (516*m, 700*m, 2), (700*m, 1024*m, 3)]];
++    let (parts, _) = split_independent(placed, &[4*m, m, 4*m, m], &mut offsets, &mut ids, 512*m);
++    assert_eq!(ids, [0, 0, 1, 1]);
++    assert_eq!(offsets, [0, 511*m, 0, 184*m]);
++    assert_eq!(parts.len(), 2);
++}
++
+ /// Use the same page and alignment rounding to score and allocate heaps.
+ fn heap_dimensions(members: impl Iterator<Item = (u64, u64)>) -> (u64, u64) {
+     let page = PAGE as u64;
+diff --git a/crates/larp-gpu/src/residency_priority.rs b/crates/larp-gpu/src/residency_priority.rs
+new file mode 100644
+index 0000000..a9e34e5
+--- /dev/null
++++ b/crates/larp-gpu/src/residency_priority.rs
+@@ -0,0 +1,216 @@
++//! D3D12 eviction hints adapted from vodka-rdna #233 (jaxe).
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
++use windows::Win32::Graphics::Direct3D12::{
++    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
++    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
++};
++use windows::core::Interface;
++
++const PRIORITY_ELEVATED_TUNED: D3D12_RESIDENCY_PRIORITY =
++    D3D12_RESIDENCY_PRIORITY(0x9800_0000_u32 as i32);
++
++/// A residency tier for a committed resource or a heap.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Priority {
++    Critical,
++    Elevated,
++    Low,
++}
++
++impl Priority {
++    fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
++        match self {
++            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
++            Self::Elevated => PRIORITY_ELEVATED_TUNED,
++            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
++        }
++    }
++}
++
++/// Cleared once the runtime says it has no `ID3D12Device1` or no
++/// `SetResidencyPriority`.
++static SUPPORTED: AtomicBool = AtomicBool::new(true);
++
++/// Counters: priority calls made (resources + heaps), and per-tier counts.
++/// [0] = total set_resource calls, [1] = total set_heap calls,
++/// [2] = Critical assignments, [3] = Elevated assignments, [4] = Low assignments.
++static RESIDENCY_COUNTERS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++/// Read the residency counters (for diagnostics / memory line).
++#[allow(dead_code)]
++pub(crate) fn counters() -> [u64; 5] {
++    std::array::from_fn(|i| RESIDENCY_COUNTERS[i].load(Ordering::Relaxed))
++}
++
++/// The tier of a committed texture by its `D3D12_RESOURCE_FLAGS`, `None` to
++/// leave a read-only or streamed texture at the default.
++pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
++    const ALLOW_RENDER_TARGET: u32 = 0x1;
++    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
++    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
++    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
++        Some(Priority::Critical)
++    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
++        Some(Priority::Elevated)
++    } else {
++        None
++    }
++}
++
++/// The tier of a heap of the alias pool's host copies (`crate::poolheap`)
++/// by the `D3D12_HEAP_FLAGS` it was made with: its heap of targets, or its
++/// one heap (which holds the targets too), is critical; its heaps of other
++/// textures and of buffers hold what its passes write.
++///
++/// Not used here yet: `crate::poolheap` keeps every heap of the pool at
++/// `HIGH` (`LARP_RESIDENCY_ALIAS_POOL`), which this split would lower for
++/// the heaps of other textures and of buffers on a resource heap tier 1 host.
++#[allow(dead_code)]
++pub(crate) fn for_alias_heap_flags(flags: u32) -> Priority {
++    // `D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES`: in both `ALLOW_ONLY_BUFFERS`
++    // and `ALLOW_ONLY_NON_RT_DS_TEXTURES`, in neither `ALLOW_ONLY_RT_DS_TEXTURES`
++    // nor `NONE`.
++    const DENY_RT_DS_TEXTURES: u32 = 0x40;
++    if flags & DENY_RT_DS_TEXTURES != 0 {
++        Priority::Elevated
++    } else {
++        Priority::Critical
++    }
++}
++
++/// The raw value of `priority` for a heap made by another's code (D3D12
++/// Memory Allocator's pools, `crate::texheap`), which sets it itself; 0
++/// (no priority set) when the priorities are off or not supported.
++///
++/// Not used here yet: this layer's D3D12 Memory Allocator shim
++/// (`d3d12ma/shim.cpp`) takes no priority for its pools.
++#[allow(dead_code)]
++pub(crate) fn raw_for_heaps(priority: Priority) -> i32 {
++    if SUPPORTED.load(Ordering::Relaxed) {
++        priority.raw().0
++    } else {
++        0
++    }
++}
++
++fn count(priority: Priority) {
++    let tier = match priority {
++        Priority::Critical => 2,
++        Priority::Elevated => 3,
++        Priority::Low => 4,
++    };
++    RESIDENCY_COUNTERS[tier].fetch_add(1, Ordering::Relaxed);
++}
++
++/// Sets the priority of a committed resource (never a placed one: set its
++/// heap's, [`set_heap`]).
++pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
++    if !SUPPORTED.load(Ordering::Relaxed) {
++        return;
++    }
++    RESIDENCY_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
++    count(priority);
++    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
++        set_pageable(device, &pageable, priority);
++    }
++}
++
++/// Sets the priority of a heap, for every resource placed in it.
++pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
++    if !SUPPORTED.load(Ordering::Relaxed) {
++        return;
++    }
++    RESIDENCY_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
++    count(priority);
++    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
++        set_pageable(device, &pageable, priority);
++    }
++}
++
++fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
++    let Ok(device1) = device.cast::<ID3D12Device1>() else {
++        if SUPPORTED.swap(false, Ordering::Relaxed) {
++            tracing::info!("residency priority: no ID3D12Device1; the default priorities stay");
++        }
++        return;
++    };
++    let objects = [Some(pageable.clone())];
++    let priorities = [priority.raw()];
++    // SAFETY: one live object and one priority, as the counts say.
++    match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
++        Ok(()) => {}
++        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
++            if SUPPORTED.swap(false, Ordering::Relaxed) {
++                tracing::info!(error = %e, "residency priority: SetResidencyPriority not supported; the default priorities stay");
++            }
++        }
++        Err(e) => {
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Ordering::Relaxed) {
++                tracing::debug!(error = %e, ?priority, "residency priority: SetResidencyPriority failed (said once)");
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Priority, for_texture_flags};
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
++        D3D12_RESIDENCY_PRIORITY_NORMAL,
++    };
++
++    #[test]
++    fn tiers_in_order_within_the_guaranteed_range() {
++        let [min, low, normal, elevated, critical, max] = [
++            D3D12_RESIDENCY_PRIORITY_MINIMUM,
++            Priority::Low.raw(),
++            D3D12_RESIDENCY_PRIORITY_NORMAL,
++            Priority::Elevated.raw(),
++            Priority::Critical.raw(),
++            D3D12_RESIDENCY_PRIORITY_MAXIMUM,
++        ]
++        .map(|p| p.0 as u32);
++        assert!(
++            min < low && low < normal && normal < elevated && elevated < critical && critical < max
++        );
++    }
++
++    #[test]
++    fn alias_heap_tiers() {
++        use super::for_alias_heap_flags;
++        use windows::Win32::Graphics::Direct3D12::{
++            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
++            D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
++        };
++        // The heap of targets, and the one heap that holds every kind.
++        assert_eq!(
++            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32),
++            Priority::Critical
++        );
++        assert_eq!(
++            for_alias_heap_flags(D3D12_HEAP_FLAG_NONE.0 as u32),
++            Priority::Critical
++        );
++        assert_eq!(
++            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32),
++            Priority::Elevated
++        );
++        assert_eq!(
++            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0 as u32),
++            Priority::Elevated
++        );
++    }
++
++    #[test]
++    fn texture_tiers() {
++        assert_eq!(for_texture_flags(0), None);
++        assert_eq!(for_texture_flags(0x8), None);
++        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
++        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
++        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
++    }
++}
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 628f6be..d417fbc 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2198,8 +2198,25 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
+     (offsets_at, total)
+ }
+ 
+-/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
+-const LIVE_SLAB_MIN: u64 = 2 << 20;
++// Keep some room for successive snapshots, but avoid reserving a full
++// 2 MiB for each small allocation during sustained streaming pressure.
++fn live_slab_capacity(total: u64, pressure: u32) -> u64 {
++    let floor = match pressure {
++        0 | 1 => 2 << 20,
++        2 | 3 => 1 << 20,
++        _ => 512 << 10,
++    };
++    total.max(floor)
++}
++
++#[test]
++fn live_slab_reserve_never_truncates_a_snapshot() {
++    let (_, small) = live_table_layout(2048, 1024);
++    for (pressure, floor) in [(0, 2048), (1, 2048), (2, 1024), (3, 1024), (4, 512)] {
++        assert_eq!(live_slab_capacity(small, pressure), floor << 10);
++        assert_eq!(live_slab_capacity((3 << 20) + 256, pressure), (3 << 20) + 256);
++    }
++}
+ 
+ /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
+ /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
+@@ -2227,10 +2244,66 @@ impl Drop for LiveSlab {
+ struct LiveSlabCursor {
+     slab: Arc<LiveSlab>,
+     used: u64,
++    idle: bool,
+ }
+ 
+ static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+ 
++fn retire_idle_slab(was_idle: &mut bool, pressure: u32, owners: usize) -> bool {
++    let idle = pressure >= 2 && owners == 1;
++    let retire = idle && *was_idle;
++    *was_idle = idle;
++    retire
++}
++
++#[test]
++fn active_snapshots_and_recovery_restart_the_idle_grace_period() {
++    let mut idle = false;
++    for (pressure, owners) in [(4, 1), (4, 2), (4, 1), (0, 1), (2, 1)] {
++        assert!(!retire_idle_slab(&mut idle, pressure, owners));
++    }
++    assert!(retire_idle_slab(&mut idle, 2, 1));
++}
++
++fn try_slab_cursor<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
++    match lock.try_lock() {
++        Ok(guard) => Some(guard),
++        Err(std::sync::TryLockError::WouldBlock) => None,
++        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
++    }
++}
++
++#[test]
++fn slab_sweep_skips_contention_and_recovers_after_poison() {
++    let lock = Mutex::new(42);
++    let held = lock.lock().unwrap();
++    assert!(try_slab_cursor(&lock).is_none());
++    drop(held);
++    assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
++    #[cfg(panic = "unwind")]
++    {
++        let _ = std::panic::catch_unwind(|| {
++            let _guard = lock.lock().unwrap();
++            panic!("poison test cursor");
++        });
++        assert!(lock.is_poisoned());
++        assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
++    }
++}
++
++// Called once per second. Drop only the cursor's own reference after
++// two consecutive idle observations. Never overwrite an old GPU range.
++pub(crate) fn trim_live_slab() {
++    let Some(mut cursor) = try_slab_cursor(&LIVE_SLAB) else { return };
++    let Some(c) = cursor.as_mut() else { return };
++    if retire_idle_slab(&mut c.idle, crate::cardmem::pressure_level(), Arc::strong_count(&c.slab)) {
++        let old = cursor.take();
++        drop(cursor);
++        // LiveSlab::drop uses host retirement. Recorded lists also keep the resource.
++        drop(old);
++    }
++}
++
+ /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
+ struct LiveGpu {
+     slab: Arc<LiveSlab>,
+@@ -2247,6 +2320,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+             if end <= c.slab.cap {
+                 let at = c.used;
+                 c.used = end;
++                c.idle = false;
+                 Some((c.slab.clone(), at))
+             } else {
+                 None
+@@ -2257,7 +2331,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+         Some(pair) => pair,
+         None => {
+             let host = host()?;
+-            let cap = total.max(LIVE_SLAB_MIN);
++            let cap = live_slab_capacity(total, crate::cardmem::pressure_level());
+             let (resource, data) = host
+                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+@@ -2268,7 +2342,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
+             let old = {
+                 let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
++                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total, idle: false })
+             };
+             drop(old);
+             (slab, 0)
+@@ -7237,11 +7311,21 @@ struct UavResources {
+ 
+ impl UavResources {
+     fn insert(&mut self, resource: &ID3D12Resource) -> bool {
+-        let key = resource.as_raw() as usize;
++        self.insert_key(resource.as_raw() as usize)
++    }
++
++    // Adapt larp-more-better #518. Promote once and skip the linear
++    // prefix search for all subsequent slab references in a large table.
++    fn insert_key(&mut self, key: usize) -> bool {
++        if !self.overflow.is_empty() {
++            return self.overflow.insert(key);
++        }
+         if self.inline.contains(&key) {
+             return false;
+         }
+         if self.inline.len() == self.inline.inline_size() {
++            self.overflow.reserve(32);
++            self.overflow.extend(self.inline.drain(..));
+             return self.overflow.insert(key);
+         }
+         self.inline.push(key);
+@@ -7249,6 +7333,22 @@ impl UavResources {
+     }
+ }
+ 
++#[test]
++fn vicecitadel_rt_dedup_promotes_once_and_keeps_first_seen_order() {
++    let mut seen = UavResources::default();
++    for i in 0..16 {
++        assert!(seen.insert_key(i));
++        assert!(!seen.insert_key(i));
++    }
++    assert!(seen.overflow.is_empty());
++    for i in 16..1024 {
++        assert!(seen.insert_key(i));
++        assert!(!seen.insert_key(i % 16));
++    }
++    assert!(seen.inline.is_empty());
++    assert_eq!(seen.overflow.len(), 1024);
++}
++
+ /// One scoped UAV barrier per distinct resource, in first-seen order.
+ /// Large rehydrates use one global barrier once more than 32 are needed.
+ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+diff --git a/crates/larp-gpu/src/sharpen.rs b/crates/larp-gpu/src/sharpen.rs
+index 42569fd..d8d95f6 100644
+--- a/crates/larp-gpu/src/sharpen.rs
++++ b/crates/larp-gpu/src/sharpen.rs
+@@ -865,6 +865,7 @@ impl Pass {
+             }
+         };
+         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
++        crate::residency_priority::set_resource(device, &made, crate::residency_priority::Priority::Critical);
+         MADE.fetch_add(1, Relaxed);
+         tracing::info!(
+             size = format_args!("{}x{}", desc.Width, desc.Height),
+diff --git a/crates/larp-gpu/src/vram8.rs b/crates/larp-gpu/src/vram8.rs
+new file mode 100644
+index 0000000..49ed309
+--- /dev/null
++++ b/crates/larp-gpu/src/vram8.rs
+@@ -0,0 +1,100 @@
++//! Optional work only. Never relax a tighter existing limit or change the
++//! reported budget, required draws or the lifetime of in-flight buffers.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum Tier {
++    #[default]
++    Normal,
++    TwoArenas,
++    OneArena,
++    NoPrewarm,
++    NoWarmReserve,
++}
++
++// Use the effective budget, including a lower launcher cap on a larger card.
++// Tests opt in on their own thread without changing the environment or OnceLock.
++#[cfg(test)]
++thread_local! {
++    static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++#[cfg(test)]
++pub(crate) fn with_mode(enabled: bool, test: impl FnOnce()) {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            TEST_ENABLED.set(self.0);
++        }
++    }
++    let _reset = Restore(TEST_ENABLED.replace(enabled));
++    test();
++}
++
++pub(crate) fn tier(used: u64, budget: u64) -> Tier {
++    #[cfg(test)]
++    let enabled = TEST_ENABLED.get();
++    #[cfg(not(test))]
++    let enabled = true;
++    select(enabled, used, budget)
++}
++
++fn select(enabled: bool, used: u64, budget: u64) -> Tier {
++    if !enabled || budget == 0 || budget > 8 << 30 {
++        return Tier::Normal;
++    }
++    // Budget is bounded above. Clamp usage too before multiplying.
++    let load = used.min(budget) * 100;
++    if load >= budget * 97 {
++        Tier::NoWarmReserve
++    } else if load >= budget * 93 {
++        Tier::NoPrewarm
++    } else if load >= budget * 88 {
++        Tier::OneArena
++    } else if load >= budget * 80 {
++        Tier::TwoArenas
++    } else {
++        Tier::Normal
++    }
++}
++
++impl Tier {
++    pub(crate) fn limit(self, existing: usize) -> usize {
++        match self {
++            Self::Normal => existing,
++            Self::TwoArenas => existing.min(2),
++            Self::OneArena | Self::NoPrewarm | Self::NoWarmReserve => existing.min(1),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Tier::*, *};
++
++    #[test]
++    fn disabled_unknown_and_larger_budgets_are_unchanged() {
++        assert_eq!(select(false, u64::MAX, 7 << 30), Normal);
++        assert_eq!(select(true, u64::MAX, 0), Normal);
++        assert_eq!(select(true, u64::MAX, (8 << 30) + 1), Normal);
++        assert_eq!(select(true, u64::MAX, 8 << 30), NoWarmReserve);
++    }
++
++    #[test]
++    fn exact_boundaries_and_recovery() {
++        let budget = 6981_u64 << 20;
++        for (percent, before, after) in [
++            (80, Normal, TwoArenas),
++            (88, TwoArenas, OneArena),
++            (93, OneArena, NoPrewarm),
++            (97, NoPrewarm, NoWarmReserve),
++        ] {
++            let at = (budget * percent).div_ceil(100);
++            assert_eq!(select(true, at, budget), after);
++            assert_eq!(select(true, at - 1, budget), before);
++            assert_eq!(after.limit(1), 1);
++        }
++        assert_eq!(TwoArenas.limit(3), 2);
++        assert_eq!(OneArena.limit(3), 1);
++        assert_eq!(select(true, 8973 << 20, budget).limit(3), 1);
++        assert_eq!(select(true, 0, budget).limit(3), 3);
++    }
++}
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 88f9c15..26d8701 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -127,7 +127,16 @@ impl Opt {
+     /// When a change takes effect in this run. One of the layer's own
+     /// options does not go through the title's settings manager.
+     fn when(&self, live: bool) -> When {
++        // A live title reset can keep two complete alias and RT generations resident.
++        // Persist the requested value through the normal next-start path instead.
+         match self.def.when {
++            When::Now if matches!(self.def.target, Target::FrameGeneration | Target::FrameGenerator)
++                && larp_gpu::cardmem::xess_swap_chain() => {
++                When::Start("ViceCitadel: XeSS creates its frame generator at startup")
++            }
++            When::Reset if larp_gpu::cardmem::g14_tight_budget() => {
++                When::Start("ViceCitadel: avoid a second render heap on a tight VRAM budget")
++            }
+             When::Now | When::Reset if !live && self.def.target.in_block() => {
+                 When::Start("no hook of the condition of the settings manager's update")
+             }

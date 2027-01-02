@@ -1,0 +1,24 @@
+name: ViceCitadel Vodka G14
+on:
+  workflow_dispatch:
+  push:
+    branches: [g14-baseline]
+    paths: ['vodka/**', '.github/workflows/vodka.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build pinned Windows runtime and test memory policy
+        shell: pwsh
+        run: ./vodka/build.ps1 -Test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ViceCitadel-Vodka-G14
+          path: target/ViceCitadel-*/
+          if-no-files-found: error
